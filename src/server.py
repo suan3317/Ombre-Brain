@@ -2040,12 +2040,12 @@ from tools import pinboard as _t_pinboard
 
 if os.environ.get("PINBOARD_URL", "").strip() and os.environ.get("PINBOARD_TOKEN", "").strip():
     @mcp.tool(structured_output=False)
-    async def broadcast_read(limit: Optional[int] = 20) -> str:
-        """[家庭公告栏Pinboard]读取/发布全家广播。读取最近的公告帖,时间倒序。limit=返回条数上限,默认 20。"""
+    async def broadcast_read(limit: Optional[int] = 20, channel: Optional[str] = None) -> str:
+        """[家庭公告栏Pinboard]读取/发布全家广播。读取最近的公告帖,时间倒序。limit=返回条数上限,默认 20。channel="security" 读服务器门铃的安全日志(默认不带,读全家广播)。"""
         return await _with_notice(
-            _t_pinboard.broadcast_read_impl(int(limit) if limit is not None else 20),
+            _t_pinboard.broadcast_read_impl(int(limit) if limit is not None else 20, channel),
             op="broadcast_read",
-            args={"limit": limit},
+            args={"limit": limit, "channel": channel},
         )
 
     @mcp.tool(structured_output=False)

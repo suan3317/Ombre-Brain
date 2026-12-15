@@ -84,8 +84,13 @@ async def _call_tool(name: str, arguments: dict) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-async def broadcast_read_impl(limit: int) -> str:
-    return await _call_tool("broadcast_read", {"limit": limit})
+async def broadcast_read_impl(limit: int, channel: str | None = None) -> str:
+    # E-17(2026-12-14):房间里也要能读安全日志。channel 原样转给 Pinboard,由对端校验
+    # (只认 broadcast / security);不传时请求体和以前逐字节一样。
+    arguments: dict = {"limit": limit}
+    if channel:
+        arguments["channel"] = channel
+    return await _call_tool("broadcast_read", arguments)
 
 
 async def broadcast_post_impl(content: str) -> str:
