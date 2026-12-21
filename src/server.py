@@ -539,7 +539,8 @@ _tools_runtime.init(
 # =============================================================
 @mcp.tool(structured_output=False)
 async def breath() -> str:
-    """无参数,睁眼看看自己记得什么:返回权重最高的未解决记忆 + 置顶核心准则。核心准则段为目录行,正文用 breath_search(query=...) 逐字拉取;浮现段超长条目(>300字)默认只给 meaning+首段,要逐字全文用 breath_advanced(full_text=True)。0 参数是刻意设计——claude.ai 按需加载工具时会跳过参数复杂的工具,拆成 0 参数才能保证每次对话自动浮现,不用手动触发。要按关键词找记忆用 breath_search(query=...);要用 catalog/tags/importance_min/valence/arousal/max_tokens/full_text 等高级模式用 breath_advanced(...)。"""
+    """无参数,睁眼看看自己记得什么:权重最高的未解决记忆 + 置顶核心准则;昨晚有梦会挂在末尾(看一次就算读过)。核心准则只给目录行,长条目(>300字)只给 meaning+首段。
+    按关键词找记忆用 breath_search(query=...);要逐字全文、目录或别的过滤用 breath_advanced(...)。"""
     return await _with_notice(
         _t_breath.dispatch(),
         op="breath",
@@ -553,7 +554,7 @@ async def breath_search(
     domain: Optional[str] = "",
     max_results: Optional[int] = 0,
 ) -> str:
-    """按关键词/语义检索记忆桶,融合关键词/BM25+语义检索,向量不可用时明确提示并退回关键词检索。命中后逐字返回桶内当前 content，不调用 LLM 摘要/改写。domain 逗号分隔,按主题域预筛。max_results=返回条数上限(默认 config.surfacing.breath_max_results,fallback 10,最大 50)。需要 tags/importance_min/valence/arousal/max_tokens/catalog 等更多过滤维度用 breath_advanced(...)。"""
+    """按关键词/语义搜记忆桶(搜的是存过的记忆,不是聊天原文)。命中后逐字返回桶内当前 content,不改写;向量不可用时会提示并退回关键词。domain 逗号分隔预筛;max_results 默认 10,最大 50。要更多过滤用 breath_advanced(...)。"""
     return await _with_notice(
         _t_breath.dispatch(query=query, domain=domain, max_results=max_results, include_dream=False),
         op="breath_search",
@@ -574,12 +575,12 @@ async def breath_advanced(
     catalog: Optional[bool] = False,
     full_text: Optional[bool] = False,
 ) -> str:
-    """breath 的全参数版;日常用 breath() / breath_search() 够了。
-不传 query=浮现模式,按权重给未解决记忆;传 query=关键词+语义检索,逐字返回不改写,向量不可用时退回关键词。
-catalog=True 只给每桶一行目录(名|域|重要度),开新对话先看目录再精准拉。
-importance_min>=1 跳过检索,按重要度降序给最多 20 条。tags="feel" 取全部感受类。
-full_text=True 浮现条目给逐字全文(默认:核心准则段是目录行,长条目只给 meaning+首段;检索模式一律逐字,不受此参数影响)。
-max_tokens / max_results 不传走 config。domain 逗号分隔;valence/arousal 0~1,-1 忽略。"""
+    """breath 的全参数版;日常用 breath() / breath_search() 就够。
+    不传 query=浮现模式(末尾带梦,算读过);传 query=检索,逐字返回不改写。
+    catalog=True 只给每桶一行目录(名|域|重要度)。
+    importance_min>=1 跳过检索,按重要度降序给最多 20 条。tags="feel" 取全部感受类。
+    full_text=True 浮现条目给逐字全文(检索模式本来就逐字)。
+    max_tokens / max_results 不传走 config。domain 逗号分隔;valence/arousal 0~1,-1 忽略。"""
     return await _with_notice(
         _t_breath.dispatch(
             query=query, max_tokens=max_tokens, domain=domain,
@@ -613,11 +614,11 @@ async def hold(
     test_data: Optional[bool] = False,
     cited: Optional[str] = "",
 ) -> str:
-    """存一条长期记忆,content 逐字保存不压缩。只在明确决定"这值得长期记住"时调,不因聊到了就存。
-pinned=True 永久核心,不衰减不合并——家里人进出、她立的规矩、关系节点必钉。feel=True 存为感受类,不进普通浮现,只走 feel 检索。
-meaning=我自己的话,这条为什么值得想起;有重量才写,每次传的是追加一条。
-media=[{"path":"album:<album_id>","note":"…"}] 挂相册里的图,只存引用。
-cited=逗号分隔的 bucket_id,标记实质影响了本次输出的既有记忆,真用上了才传。tags 逗号分隔,importance 1-10。"""
+    """存一条长期记忆(是记事;留给她或以后自己的话用 letter_write),content 逐字保存不压缩。只在明确决定"这值得长期记住"时调,不因聊到了就存。
+    pinned=True 永久核心,不衰减不合并——家里人进出、她立的规矩、关系节点必钉。feel=True 存为感受类,不进普通浮现,只走 feel 检索。
+    meaning=我自己的话,这条为什么值得想起;有重量才写,每次传的是追加一条。
+    media=[{"path":"album:<album_id>","note":"…"}] 挂相册里的图,只存引用。
+    cited=逗号分隔的 bucket_id,标记实质影响了本次输出的既有记忆,真用上了才传。tags 逗号分隔,importance 1-10。"""
     return await _with_notice(
         _t_hold.dispatch(
             content=content, tags=tags, importance=importance,
@@ -814,11 +815,11 @@ async def letter_write(
     lock_type: Optional[str] = "none",
     unlock_date: Optional[str] = "",
 ) -> str:
-    """写一封信,原文永久保存,不压缩不衰减。留给对方、或留给以后自己的话写这里,不要写成记忆。
-author 必填:"user" / "ai" / 任意署名。content 必填。title、date、user_name、ai_name 可选。
-锁(默认不锁):lock_type="timed" 必须同时给未来的 unlock_date(日期或完整时刻,无时区按洛杉矶),到期前对方只看到"有一封锁到 X 日的信",标题正文都不可见;"permanent" 永久封存。
-锁只有写信方能改(letter_lock_update);锁信只能以 AI 署名写,不替 user 代写。
-普通 breath 不返回信件;SessionStart 带双方各最新一封(锁着的不带)。"""
+    """写一封信:留给对方、或留给以后自己的话(是留话,不是记事;记事用 hold)。原文永久保存,不压缩不衰减。
+    author 必填:"user" / "ai" / 任意署名。content 必填。title、date、user_name、ai_name 可选。
+    锁(默认不锁):lock_type="timed" 必须同时给未来的 unlock_date(日期或完整时刻,无时区按洛杉矶),到期前对方只看到"有一封锁到 X 日的信",标题正文都不可见;"permanent" 永久封存。
+    锁只有写信方能改(letter_lock_update);锁信只能以 AI 署名写,不替 user 代写。
+    breath 不返回信件,读信用 letter_read;SessionStart 带双方各最新一封(锁着的不带)。"""
     return await _with_notice(
         _t_plan.letter_write(
             author=author, content=content, user_name=user_name,
@@ -897,10 +898,9 @@ async def I(
 
 @mcp.tool(structured_output=False)
 async def dream(window_hours: Optional[int] = 48) -> str:
-    """读取最近 window_hours（默认 48h）内有变动的所有记忆桶,用于回顾与消化。
-    每个桶返回其在窗口内的最新内容（按 last_active 取）,完整正文不截断。
-    可据此操作：放下的 → trace(resolved=1) 沉底；有沉淀的 → hold(feel=True, source_bucket=...) 记录；无沉淀则不操作。
-    候选桶超过 40 时按 decay_engine.calculate_score() 排序取前 40，避免一次返回过多。"""
+    """不是看梦。回顾最近 window_hours(默认 48h)动过的记忆桶,用来消化:每桶给窗口内最新正文,不截断;超过 40 个按权重取前 40。
+    看完:放下的 → trace(resolved=1);有沉淀的 → hold(feel=True, source_bucket=...);没有就不动。
+    看梦用 breath() 或 wake。"""
     return await _with_notice(
         _t_dream.dispatch(window_hours=window_hours),
         op="dream",
@@ -927,7 +927,7 @@ async def _dream_keep_impl(date: str) -> str:
 
 @mcp.tool(structured_output=False)
 async def dream_keep(date: str) -> str:
-    """保留某晚的梦。梦默认 48 小时后烧毁,只有 kept 的留在梦境书。date=YYYY-MM-DD（对应梦投递段/梦境书里显示的那个日期）。已经烧掉的梦无法再保留。"""
+    """留下某晚的梦(只管留,不能读)。梦挂在 breath() / wake 返回的末尾,默认 48 小时后烧掉;留下的会追加进文件区 梦境书.md,用 file_read 看。date=YYYY-MM-DD(梦上显示的那个日期)。已经烧掉的留不了。"""
     return await _with_notice(
         _dream_keep_impl(date),
         op="dream_keep",
@@ -1256,8 +1256,7 @@ async def album_add(
     tags: Optional[str] = "",
     linked_buckets: Optional[str] = "",
 ) -> str:
-    """album_add:往相册里记一条**只有字、没有图**的条目(add a text-only album entry)。title=一行短标题;note=详情说明;tags=逗号分隔;linked_buckets=逗号分隔的 bucket_id。
-这条通道传不了图像数据,Ombre 也不会去拉任何 URL——在 Everlight 房间里要把她发的图存进相册,用那边的 save_to_album 工具。全部手动:她发的图你觉得值得留才存,不值得就不存。"""
+    """album_add:往相册里记一条只有字、没有图的条目(add a text-only album entry)。存不了图,也不会去拉 URL;在 Everlight 房间里存她发的图用 save_to_album。title=一行短标题;note=详情;tags=逗号分隔;linked_buckets=逗号分隔的 bucket_id。手动,值得留才记。"""
     return await _with_notice(
         _t_album.album_add(title=title or "", note=note or "", tags=tags, linked_buckets=linked_buckets),
         op="album_add",
@@ -1669,12 +1668,12 @@ async def _wake_impl(window_hours: int) -> str:
     header = _tr(
         "# 醒来简报\n"
         "顺序:我是谁 → 什么最重 → 留言板 → 刚发生什么 → 东西放哪 → 继承给下一个我的种子。\n"
-        "细节按需追查:breath(query=...) 检索、file_read 读文件、dream 看完整近况。\n",
+        "细节按需追查:breath_search(query=...) 找记忆、file_read 读文件、dream 回顾近 48 小时动过的记忆。\n",
         "# Waking Briefing\n"
         "Order: who I am → what matters most → message board → what just happened → "
         "where things are → seeds inherited for the next me.\n"
-        "Chase details as needed: breath(query=...) to search, file_read for files, "
-        "dream for the full recent picture.\n",
+        "Chase details as needed: breath_search(query=...) to find memories, file_read for files, "
+        "dream to review memories touched in the last 48 hours.\n",
     )
     result = header + "\n\n" + "\n\n".join(parts)
 
@@ -1696,7 +1695,7 @@ async def _wake_impl(window_hours: int) -> str:
 async def wake(
     window_hours: Optional[int] = 48,
 ) -> str:
-    """wake:醒来/睁眼/新窗口 handoff 简报(wake up briefing for new session)。新窗口第一件事调用,一次返回六部分:①自我认知(I) ②核心记忆(importance>=8) ③留言板末尾 ④最近 window_hours 小时连续性(默认48) ⑤文件区目录含交接文件提示 ⑥继承区(seed:true,不受 importance 阈值限制,不占浮现配额)。替代逐个调用 breath/dream/file_read 的醒来流程。"""
+    """wake:新窗口第一件事,醒来简报(wake up briefing for new session)。一次返回六部分:①自我认知(I) ②核心记忆(importance>=8) ③留言板末尾 ④最近 window_hours 小时(默认 48)的连续性 ⑤文件区目录和交接文件提示 ⑥继承区(seed)。昨晚有梦在末尾预览(不算读过)。替代逐个调 breath / dream / file_read。"""
     return await _with_notice(
         _wake_impl(int(window_hours or 48)),
         op="wake",
@@ -2041,7 +2040,7 @@ from tools import pinboard as _t_pinboard
 if os.environ.get("PINBOARD_URL", "").strip() and os.environ.get("PINBOARD_TOKEN", "").strip():
     @mcp.tool(structured_output=False)
     async def broadcast_read(limit: Optional[int] = 20, channel: Optional[str] = None) -> str:
-        """[家庭公告栏Pinboard]读取/发布全家广播。读取最近的公告帖,时间倒序。limit=返回条数上限,默认 20。channel="security" 读服务器门铃的安全日志(默认不带,读全家广播)。"""
+        """[Pinboard]读全家公告,时间倒序。limit 默认 20。channel="security" 读服务器门铃的安全日志(不带就是公告)。日常动态、点赞、评论在 moments_*。"""
         return await _with_notice(
             _t_pinboard.broadcast_read_impl(int(limit) if limit is not None else 20, channel),
             op="broadcast_read",
@@ -2050,7 +2049,7 @@ if os.environ.get("PINBOARD_URL", "").strip() and os.environ.get("PINBOARD_TOKEN
 
     @mcp.tool(structured_output=False)
     async def broadcast_post(content: str) -> str:
-        """[家庭公告栏Pinboard]读取/发布全家广播。发一条公告帖;署名由服务端按调用方 token 决定,不接受 author 参数。content=帖子正文,不能为空。"""
+        """[Pinboard]发一条全家公告(通报、周知用;日常动态用 moments_post)。署名由服务端按 token 定,不收 author。content=正文,不能为空。"""
         return await _with_notice(
             _t_pinboard.broadcast_post_impl(content),
             op="broadcast_post",

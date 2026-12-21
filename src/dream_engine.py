@@ -43,6 +43,7 @@ import json
 import random
 import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta, date as _date
 from pathlib import Path
 
@@ -888,6 +889,70 @@ def list_dream_book_entries(buckets_dir: str) -> list[dict]:
     return entries
 
 
+# ----------------------------------------------------------------
+# T-3 修订 1(2026-12-20,她定的):留下的梦在文件区另记一本 梦境书.md
+# ----------------------------------------------------------------
+# 住户没有工具能读回梦境书(dream_book/ 不在文件区),她定:像留言板那样,在文件区
+# 根目录起一个 梦境书.md,每次 keep 成功把那晚的梦追加进去,住户用 file_read 看。
+# - 只追加,不改写、不删中间段;后台删掉 kept 的梦,这份也不动(她 22:55 定)。
+# - 同一晚只记一次:按 "## YYYY-MM-DD " 开头的标题行查重。
+# - 正文原样,一个字不改;标题行带日期、基调、记忆度。
+# - 追加失败不影响 keep 本身,只记日志(调用方负责 try)。
+# 住户 dream_keep 和后台"保留"都走 dream_book_keep,所以两边都会追加。
+DREAM_BOOK_FILE_NAME = "梦境书.md"
+_DREAM_BOOK_FILE_LOCK = threading.Lock()
+
+
+def dream_book_file_path(buckets_dir: str) -> str:
+    """文件区根目录下的 梦境书.md(文件区 = <buckets_dir>/files,和 server._fz_root 一致)。"""
+    return os.path.join(buckets_dir, "files", DREAM_BOOK_FILE_NAME)
+
+
+def _dream_book_file_header() -> str:
+    return _t(
+        "# 梦境书\n\n留下来的梦,每次 dream_keep 后追加在最后。只追加,不改不删。\n",
+        "# Dream Book\n\nKept dreams, appended at the end after each dream_keep. "
+        "Append-only: never edited or removed.\n",
+    )
+
+
+def _dream_book_entry_title(date_str: str, tone: str, level: str) -> str:
+    bits = [f"{date_str} " + _t("夜", "night")]
+    bits += [str(x) for x in (tone, level) if x]
+    return "## " + " · ".join(bits)
+
+
+def dream_book_file_has(buckets_dir: str, date_str: str) -> bool:
+    path = dream_book_file_path(buckets_dir)
+    if not os.path.isfile(path):
+        return False
+    prefix = f"## {date_str} "
+    with open(path, "r", encoding="utf-8") as f:
+        return any(line.startswith(prefix) for line in f)
+
+
+def append_kept_dream_to_file(buckets_dir: str, date_str: str, tone: str, level: str, body: str) -> bool:
+    """把一晚留下的梦追加到 梦境书.md 末尾。已经有这一晚就不写,返回 False;写了返回 True。
+    出错直接抛,调用方决定怎么处理(keep 那边只记日志)。"""
+    path = dream_book_file_path(buckets_dir)
+    with _DREAM_BOOK_FILE_LOCK:
+        if dream_book_file_has(buckets_dir, date_str):
+            return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        new_file = not os.path.isfile(path) or os.path.getsize(path) == 0
+        text = str(body or "")
+        chunk = (_dream_book_file_header() if new_file else "") + "\n" + \
+            _dream_book_entry_title(date_str, tone, level) + "\n\n" + text + ("" if text.endswith("\n") else "\n")
+        if not new_file:
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    chunk = "\n" + chunk
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(chunk)
+    return True
+
+
 def dream_book_keep(buckets_dir: str, date_str: str, now: datetime | None = None) -> dict:
     """把某晚的梦标记 kept，永久保留。已经 burned 的没法再 keep——正文
     已经被占位句替换掉，keep 也留不回原文，如实拒绝而不是假装成功。"""
@@ -921,6 +986,13 @@ def dream_book_keep(buckets_dir: str, date_str: str, now: datetime | None = None
             f.write(fm.dumps(post))
     except Exception as e:
         return {"ok": False, "error": _t(f"写入失败: {e}", f"Write failed: {e}")}
+    # T-3 修订 1:第一次变成 kept 时追加进文件区 梦境书.md;失败不影响 keep。
+    try:
+        append_kept_dream_to_file(
+            buckets_dir, date_str, post.get("tone", ""), post.get("level", ""), str(post.content or ""),
+        )
+    except Exception as e:
+        logger.warning(f"dream_book: 追加文件区 {DREAM_BOOK_FILE_NAME} 失败(keep 已成功) {date_str}: {e}")
     return {"ok": True, "date": date_str, "already_kept": False}
 
 
