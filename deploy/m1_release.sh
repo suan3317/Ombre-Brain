@@ -10,6 +10,15 @@
 #     删掉 handoff/、full-stack/personas/、名叫 .env / *.env 的文件;有符号链接就停下不换;
 #     写 MIRROR_VERSION(仓库、commit、发布时间 LA;不碰仓库自己的 VERSION);整目录替换(旧版删掉的文件镜像里也没了)。
 #     run 核对通过后铺;rollback 后按退回那版的包重铺;mirror 模式只铺镜像。
+#   2026-12-22(F)起 chatnest 多一关:build 出新镜像后、换容器前,用新镜像起一个临时容器跑两组测试
+#     (压缩锁绊线、T-2 工具预算)。临时容器不挂数据卷、不带 env 文件、不开端口,跑完自动删;pytest 现装在
+#     临时容器里,不进镜像。没过就停:线上容器不动,m1 标签指回原来那版。
+#     这一关自己出毛病(临时容器起不来、pytest 装不上、超过 15 分钟)也一样停,不会跳过继续;报错会分开写。
+#     确定是关卡自己的毛病、又急着发:命令最前面加 CHATNEST_SKIP_GATE=1,只对这一次有效。
+#     (要 Silvia 本人说跳过才用;测试真没过的时候不许用它。)
+#   发版规矩(F,2026-12-22):Ombre 改了工具说明(增删工具、改名、改描述或参数),就连 chatnest 一起发,
+#     不单发 Ombre。先发 ombre,再发 chatnest(代码没变就用线上那个 commit 再 run 一次,重建容器)。
+#     不然房间的旧会话带着旧工具清单,5.6 / Fable 5.2 下一次 roll、编辑、切分支会撞一次前文校验的 400。
 #   两个项目(2026-11-19 E-6 起加 chatnest-home,Silvia 看过 diff 点头):
 #     ombre    = 本仓库(Ombre-Brain),容器名只允许 ombre-*
 #     chatnest = chatnest-home 仓库(默认 ~/Documents/chatnest-home,可用 CHATNEST_REPO 改),
@@ -35,6 +44,8 @@
 set -euo pipefail
 
 CONF="${OMBRE_M1_DEPLOY_CONF:-$HOME/.ombre-m1-deploy}"
+SKIP_GATE=0
+[ "${CHATNEST_SKIP_GATE:-}" != 1 ] || SKIP_GATE=1
 
 # ------------------------------------------------------------ 项目
 PROJECT=ombre
@@ -134,7 +145,7 @@ package() {
 
 # ------------------------------------------------------------ 服务器端(经 ssh 执行)
 remote() {
-  "${SSH[@]}" bash -s -- "$PROJECT" "$@" <<'REMOTE'
+  "${SSH[@]}" env SKIP_GATE="$SKIP_GATE" bash -s -- "$PROJECT" "$@" <<'REMOTE'
 set -euo pipefail
 KIND="$1"; MODE="$2"; shift 2
 case "$KIND" in
@@ -203,6 +214,18 @@ mirror_from_pkg() {
   fi
   sudo -n rm -rf -- "$old"
   echo "✅ 代码镜像 $MIRROR_ROOT/$MIRROR → $sha($(sudo -n find "$MIRROR_ROOT/$MIRROR" -type f | wc -l) 个文件)"
+}
+
+# gate_chatnest <镜像>:在新镜像的临时容器里跑两组测试。不挂 /srv/m1/data、不带 env 文件、不开端口。
+# 返回:0 过了;1 测试没过;其他 = 关卡自己出毛病(90 = pytest 装不上,124 = 超时,125 起 = 容器起不来,
+# 2~5 = pytest 没跑成)。
+GATE_TESTS="tests/test_cli_compact_tripwire.py tests/test_t2_sdk_tool_budget.py"
+gate_chatnest() {
+  # 注意:后面接着 || 调用,set -e 不管用,靠返回值判
+  sudo -n docker rm -f chatnest-gate >/dev/null 2>&1 || true      # 上次留下的同名容器
+  sudo -n timeout 900 docker run --rm --name chatnest-gate "$1" sh -c \
+    "pip install -q --root-user-action=ignore --disable-pip-version-check pytest==9.2.0 || exit 90; python -m pytest -q -p no:cacheprovider $GATE_TESTS" \
+    </dev/null 2>&1
 }
 
 mirror_state() {
@@ -336,6 +359,28 @@ case "$MODE" in
     fi
     NEW_ID="$(D image inspect -f '{{.Id}}' $IMAGE:m1)"
     echo "✅ build 完成: $IMAGE:$TAG"
+    if [ "$KIND" = chatnest ] && [ "${SKIP_GATE:-0}" = 1 ]; then
+      echo "⚠️  CHATNEST_SKIP_GATE=1:这一次跳过新镜像测试"
+    elif [ "$KIND" = chatnest ]; then
+      echo "新镜像临时容器里跑两组测试(压缩锁绊线、T-2 工具预算)…"
+      GATE_LOG="chatnest-home.gate.log.$SHA"
+      GATE_RC=0
+      gate_chatnest "$NEW_ID" | sudo -n tee "$GATE_LOG" >/dev/null || GATE_RC=$?
+      if [ "$GATE_RC" = 0 ]; then
+        echo "✅ 新镜像测试通过: $(sudo -n tail -1 "$GATE_LOG" 2>/dev/null || true)"
+      else
+        # 先收拾(删临时容器、标签指回去),再打日志;日志读不出来也不许断在半路
+        D rm -f chatnest-gate >/dev/null 2>&1 || true
+        if [ -n "$PREV_ID" ]; then
+          D tag "$IMAGE:prev-build" $IMAGE:m1
+          [ "$SAME_COMMIT" = 0 ] || D tag "$IMAGE:prev-build" "$IMAGE:$TAG"
+          D rmi "$IMAGE:prev-build" >/dev/null 2>&1 || true
+        fi
+        sudo -n tail -30 "$GATE_LOG" 2>/dev/null || true
+        if [ "$GATE_RC" = 1 ]; then WHY="新镜像测试没过"; else WHY="测试没跑成(关卡自己出毛病,代码 $GATE_RC)"; fi
+        fail "$WHY,没有重建任何容器,m1 标签已指回原来那版。完整日志: /srv/m1/build/$GATE_LOG"
+      fi
+    fi
     if [ -n "$PREV_ID" ] && [ "$PREV_ID" != "$NEW_ID" ]; then
       if [ "$SAME_COMMIT" = 1 ]; then
         echo "同一个 commit 重新 build:rollback 标签不动(还是上一个 commit 那版:$(img_short $IMAGE:rollback))"
