@@ -171,7 +171,7 @@ class TestRetention:
             "import_cohort_windows": [{"start": window_start, "end": window_end, "exempt": []}]
         })
         eng = DecayEngine(cfg, None)
-        now = datetime.now()
+        now = datetime(2026, 7, 10)  # 固定:用真实时间的话,日子一久两边四舍五入成一样,测不出来
 
         # 两个桶 created 时间戳在窗口内相差 20 分钟（典型批量导入的聚集特征），
         # 中性化后年龄应该按窗口结束时刻算，两者 retention 应该完全相等。
@@ -187,7 +187,7 @@ class TestRetention:
             "import_cohort_windows": [{"start": window_start, "end": window_end, "exempt": [exempt_ts]}]
         })
         eng = DecayEngine(cfg, None)
-        now = datetime.now()
+        now = datetime(2026, 7, 10)  # 固定:用真实时间的话,日子一久两边四舍五入成一样,测不出来
 
         exempt_bucket = {"type": "dynamic", "importance": 5, "created": exempt_ts}
         neutralized_bucket = {"type": "dynamic", "importance": 5, "created": "2026-07-06T02:09:00"}
