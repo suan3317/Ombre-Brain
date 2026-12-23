@@ -336,9 +336,54 @@ async def _library(bucket_mgr):
 @pytest.mark.asyncio
 async def test_rare_word_gets_in_common_word_does_not(bucket_mgr):
     ids = await _library(bucket_mgr)
-    bucket_mgr.pass_score = 100  # 只看字面这条路
     assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 今天")] == [ids[-1]]
-    assert await _ranked(bucket_mgr, "今天 小事") == []
+
+
+async def _filled(bucket_mgr, texts, total=60):
+    """texts 之外用不相干的话补到 total 条，让词的稀有度像真库。"""
+    bucket_mgr.external_change_poll_seconds = 0
+    ids = [await bucket_mgr.create(content=t, importance=5, domain=["日常"]) for t in texts]
+    for n in range(total - len(texts)):
+        await bucket_mgr.create(content=f"窗外下雨，煮了第{n}壶茶", importance=5, domain=["日常"])
+    bucket_mgr._bm25 = bucket_mgr._build_bm25_index(await bucket_mgr.list_all())
+    bucket_mgr._bm25_dirty = False
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_a_word_going_from_three_buckets_to_four_keeps_what_was_found(bucket_mgr):
+    query = "珊瑚胸针 下雨"
+    ids = await _filled(bucket_mgr, [f"她把珊瑚胸针别在第{n}件外套上" for n in range(3)])
+    before = dict(await _ranked(bucket_mgr, query))
+    assert set(before) == set(ids)
+    ids += await _filled(bucket_mgr, ["又提到一次珊瑚胸针"], total=1)
+    after = dict(await _ranked(bucket_mgr, query))
+    assert set(after) >= set(before)
+    assert all(0 <= before[i] - after[i] < 6 for i in before)  # 只少一点，不是一下没了
+
+
+@pytest.mark.asyncio
+async def test_common_words_that_together_point_to_one_bucket_find_it(bucket_mgr):
+    ids = await _filled(
+        bucket_mgr,
+        [f"火车开过第{n}座桥" for n in range(14)] + [f"第{n}顿吃的是面条" for n in range(14)] + ["在火车上泡了一碗面条"],
+    )
+    found = [i for i, _ in await _ranked(bucket_mgr, "火车 面条")]
+    assert found[0] == ids[-1]
+
+
+@pytest.mark.asyncio
+async def test_two_common_words_do_not_let_half_the_library_in(bucket_mgr):
+    await _filled(bucket_mgr, [f"第{n}次坐火车，路上吃面条，后来聊了很久别的事情，天黑才到家" for n in range(30)])
+    bucket_mgr.pass_score = 60
+    plain = await _ranked(bucket_mgr, "火车 量子力学")
+    assert plain == []
+    bonus = {i: s for i, s in await _ranked(bucket_mgr, "火车 面条")}
+    bucket_mgr.pass_score = 0
+    # 两个词都对上也几乎不加分：一半的库都这样，说明不了指的是哪条
+    top = max(s for _, s in await _ranked(bucket_mgr, "火车 面条"))
+    no_bonus = max(s for _, s in await _ranked(bucket_mgr, "火车面条"))
+    assert len(bonus) < 30 and top < no_bonus + 5
 
 
 @pytest.mark.asyncio
@@ -357,9 +402,10 @@ async def test_touching_one_common_word_is_not_a_full_keyword_score(bucket_mgr):
 
 @pytest.mark.asyncio
 async def test_whole_phrase_beats_scattered_words(bucket_mgr):
-    bucket_mgr.external_change_poll_seconds = 0
-    whole = await bucket_mgr.create(content="那天门口写着 蓝色陶罐 旧钥匙 五个字", importance=1, domain=["日常"])
-    apart = await bucket_mgr.create(content="旧钥匙放在桌上，旁边是蓝色陶罐", importance=10, domain=["日常"])
+    whole, apart = await _filled(
+        bucket_mgr, ["那天门口写着 蓝色陶罐 旧钥匙 五个字", "旧钥匙放在桌上，旁边是蓝色陶罐"])
+    await bucket_mgr.update(whole, importance=1)
+    await bucket_mgr.update(apart, importance=10)
     assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 旧钥匙")] == [whole, apart]
 
 

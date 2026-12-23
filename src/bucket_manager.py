@@ -214,8 +214,7 @@ _DEFAULT_PASS_SCORE = 38       # 搜得到的最低分（0~100，不含时间和
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，同分才看重要度、再看新旧
-_RARE_WORD_MAX_BUCKETS = 3     # 多词检索里，一个词最多出现在这么多条里才算少见词
-_RARE_WORD_BONUS = 25.0        # 对上少见词的加分上限，按对上的词的稀有度给
+_WORDS_BONUS = 25.0            # 多词检索的加分上限：对上的词占这句话多少 × 合起来有多指向这一条
 _LITERAL_MATCH_BONUS = 40.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
 # topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
@@ -2050,15 +2049,28 @@ class BucketManager:
         # 空格隔开的多个词：每个词在全库几条里有，决定它有多稀有。
         words = [w for w in dict.fromkeys(q_norm.split()) if len(w) >= 2]
         rarity: dict[str, float] = {}
-        rare: set[str] = set()
+        words_in: list[frozenset] = []
         if len(words) > 1:
-            hays = [hay_of(b) for b in all_buckets]
+            words_in = [frozenset(w for w in words if w in h) for h in map(hay_of, all_buckets)]
             for w in words:
-                df = sum(w in h for h in hays)
-                rarity[w] = math.log((len(hays) + 1) / (df + 1))
-                if df <= _RARE_WORD_MAX_BUCKETS:
-                    rare.add(w)
+                df = sum(w in found for found in words_in)
+                rarity[w] = math.log((len(words_in) + 1) / (df + 1))
         rarity_sum = sum(rarity.values())
+        bonus_of: dict[frozenset, float] = {}
+
+        def words_bonus(found: frozenset) -> float:
+            """对上的词越能把这句话说全、合起来越只指向这一条，加得越多。
+            没有"几条以内才算"的门槛：库里多一条同样的，只少一点，不会一下没了。"""
+            if not found or rarity_sum <= 0:
+                return 0.0
+            if found not in bonus_of:
+                same = max(1, sum(found <= other for other in words_in))
+                total = len(words_in) + 1
+                # 只有这一条 = 1，满库都是 = 0
+                pointing = 1.0 if same == 1 else max(0.0, math.log(total / (same + 1)) / math.log(total / 2))
+                share = sum(rarity[w] for w in found) / rarity_sum
+                bonus_of[found] = _WORDS_BONUS * share * pointing ** 2
+            return bonus_of[found]
 
         scored = []
         ties: dict[str, tuple] = {}
@@ -2067,16 +2079,12 @@ class BucketManager:
 
             try:
                 # 字面命中：查询串原样出现在 name/tags/domain/正文 → 召回保障 + 排序加分
-                literal_hit = rare_hit = False
+                literal_hit = False
                 word_bonus = 0.0
                 if q_norm:
                     hay = hay_of(bucket)
                     literal_hit = q_norm in hay
-                    hit_words = [w for w in rarity if w in hay]
-                    # 任一词对上不算数，至少要有一个少见词；满库都有的词份量接近 0。
-                    rare_hit = any(w in rare for w in hit_words)
-                    if hit_words and rarity_sum > 0:
-                        word_bonus = _RARE_WORD_BONUS * sum(rarity[w] for w in hit_words) / rarity_sum
+                    word_bonus = words_bonus(frozenset(w for w in rarity if w in hay))
 
                 # Dim 1: topic relevance (fuzzy text, 0~1)
                 topic_score = self._calc_topic_score(query, bucket)
@@ -2125,7 +2133,7 @@ class BucketManager:
                 # Threshold check uses raw (pre-penalty) score so resolved buckets
                 # 阈值用原始分数判定，确保 resolved 桶在关键词命中时仍可被搜出
                 # remain reachable by keyword (penalty applied only to ranking).
-                text_match = pass_score >= self.pass_score or literal_hit or rare_hit
+                text_match = normalized >= self.pass_score or literal_hit
                 semantic_match = (
                     semantic_score is not None
                     and semantic_score >= _VECTOR_RECALL_THRESHOLD
