@@ -37,6 +37,11 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 
+try:
+    from visit_clock import VisitClock  # type: ignore
+except ImportError:  # pragma: no cover
+    from .visit_clock import VisitClock  # type: ignore
+
 # 统一错误体系：越界 clamp 时上报 OB-W001/OB-W002（rule.md §11）
 try:
     from errors import push_warning as _ob_push_warning  # type: ignore
@@ -401,6 +406,8 @@ class BucketManager:
         # --- Optional embedding engine for pre-filtering / 可选 embedding 引擎，用于预筛候选集 ---
         self.embedding_engine = embedding_engine
         self.embedding_outbox = None
+        # 衰减修订 v1 段 1:她来过的日子。这一版只走钟,不参与任何排序。
+        self.visit_clock = VisitClock(self.base_dir)
         ledger_path = config.get("ledger_path") or os.path.join(
             self.base_dir, "_ledger", "events.jsonl"
         )

@@ -2833,6 +2833,20 @@
       <div style="margin-top:6px;font-size:11px;color:var(--text-light);">注：本「保存」按钮同时提交「引擎」与「桶行为」中除采样外的所有字段（同一个 /api/config 接口），并立即写入 config.yaml。</div>
     </div>
 
+    <!-- 她来过的日子(衰减修订 v1 段 1) -->
+    <div class="config-section" id="sec-visits" data-sgroup="basics">
+      <h3>来过的日子 <span class="sec-en">Visit Clock</span></h3>
+      <p style="font-size:12px;color:var(--text-dim);margin:0 0 10px;line-height:1.7;">记忆按你来过几天变老,你不来的日子不算。一天从洛杉矶时间早上 7 点开始,到第二天早上 7 点。</p>
+      <div id="visits-summary" style="font-size:13px;line-height:1.8;margin-bottom:10px;">加载中…</div>
+      <div class="config-row" style="align-items:center;">
+        <label>补记一天</label>
+        <input type="date" id="visits-date" style="width:160px;" />
+        <button id="visits-add" onclick="addVisitDay()" style="font-size:12px;padding:0 12px;height:36px;">补记</button>
+        <span id="visits-msg" style="font-size:12px;"></span>
+      </div>
+      <div style="font-size:11px;color:var(--text-light);">你在官方 App 找他聊过、这里没记上的那天,在这里补。同一天只记一次,补了不能撤。</div>
+    </div>
+
     <!-- ④ 桶行为 -->
     <div class="config-section" id="sec-bucket" data-sgroup="basics">
       <h3>桶行为 <span class="sec-en">Bucket Behavior</span></h3>
@@ -4286,6 +4300,50 @@ async function testSamplingBreath() {
 // 工具箱已合并进「设置」（方案 A）：采样开关在「桶行为」、外网访问在「我」、
 // 立即备份在「GitHub 同步」。原 tool* 开关/动作函数连同 Toolbox tab 一并移除。
 
+const VISIT_KIND_LABEL = { confirmed: '确证', approx: '近似', manual: '补记' };
+
+function renderVisits(d) {
+  const box = document.getElementById('visits-summary');
+  if (!box) return;
+  const c = d.counts || {};
+  const recent = (d.recent || []).map(r => esc(r.day) + '(' + esc(VISIT_KIND_LABEL[r.kind] || r.kind) + ')').join('、');
+  box.innerHTML = '一共 <b>' + Number(d.total || 0) + '</b> 天:确证 ' + Number(c.confirmed || 0) +
+    '、近似 ' + Number(c.approx || 0) + '、补记 ' + Number(c.manual || 0) +
+    '<br><span style="font-size:12px;color:var(--text-dim);">最近:' + (recent || '还没有') + '</span>';
+  const input = document.getElementById('visits-date');
+  if (input && d.today) input.max = d.today;
+}
+
+async function loadVisits() {
+  const box = document.getElementById('visits-summary');
+  try {
+    const resp = await authFetch('/api/visits');
+    if (!resp) return;
+    const d = await resp.json();
+    if (!resp.ok) { box.textContent = '读不出来:' + (d.error || resp.status); return; }
+    renderVisits(d);
+  } catch (e) { box.textContent = '读不出来:' + e.message; }
+}
+
+async function addVisitDay() {
+  const msg = document.getElementById('visits-msg');
+  const btn = document.getElementById('visits-add');
+  const day = document.getElementById('visits-date').value;
+  if (!day) { msg.textContent = '先选一天。'; return; }
+  btn.disabled = true;
+  try {
+    const resp = await authFetch('/api/visits/manual', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ date: day }),
+    });
+    if (!resp) return;
+    const d = await resp.json();
+    if (!resp.ok) { msg.textContent = d.error || '没记上。'; return; }
+    msg.textContent = d.added ? '记上了。' : '这天已经有了。';
+    renderVisits(d.summary);
+  } catch (e) { msg.textContent = '没记上:' + e.message; }
+  finally { btn.disabled = false; }
+}
+
 async function loadHostVault() {
   const input = document.getElementById('settings-host-vault');
   const msg = document.getElementById('settings-host-vault-msg');
@@ -4532,6 +4590,7 @@ document.querySelectorAll('.tab').forEach(tab => {
       refreshEnvConfig();
       loadGithubStatus();
       loadSamplingSettings();
+      loadVisits();
       loadEnvVars();
       loadHostVault();
       loadLocalEmbStatus();

@@ -35,6 +35,11 @@ try:
 except ImportError:  # pragma: no cover
     from ..utils import get_ai_name  # type: ignore
 
+try:
+    from visit_clock import is_her_signature  # type: ignore
+except ImportError:  # pragma: no cover
+    from ..visit_clock import is_her_signature  # type: ignore
+
 
 def _normalize_author(raw: str) -> str:
     """把传入署名归一化为存储值，与 tools/plan/core.letter_write 同一套规则：
@@ -178,6 +183,11 @@ def register(mcp) -> None:
                 writer_name=writer_name,
             )
             await sh.bucket_mgr.update(bid, **extra)
+            # 衰减修订 v1:她在后台署自己名写的信 = 来过。只认这个入口,住户用工具代存的不算。
+            if is_her_signature(raw_author):
+                clock = getattr(sh.bucket_mgr, "visit_clock", None)
+                if clock is not None:
+                    clock.record_now("letter")
             return JSONResponse({
                 "ok": True,
                 "id": bid,

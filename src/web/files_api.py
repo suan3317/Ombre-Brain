@@ -27,6 +27,11 @@ try:
 except ImportError:  # pragma: no cover
     from .. import file_zone as _fz  # type: ignore
 
+try:
+    from visit_clock import is_her_signature  # type: ignore
+except ImportError:  # pragma: no cover
+    from ..visit_clock import is_her_signature  # type: ignore
+
 _MAX_UPLOAD = 10 * 1024 * 1024  # 网页上传上限 10MB
 _BOARD = "留言板.md"              # 留言板文件,与 MCP 端 file_save/file_read 共用
 
@@ -291,6 +296,11 @@ def register(mcp) -> None:
             prefix = "\n"
         with open(path, "a", encoding="utf-8") as f:
             f.write(prefix + block)
+        # 衰减修订 v1:她在留言板留字 = 来过。署名认不准的不记;记不上也不影响留言。
+        if is_her_signature(author):
+            clock = getattr(sh.bucket_mgr, "visit_clock", None)
+            if clock is not None:
+                clock.record_now("board")
         return JSONResponse({"ok": True})
 
     @mcp.custom_route("/api/files/delete", methods=["POST"])
