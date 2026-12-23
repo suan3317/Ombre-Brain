@@ -13,6 +13,8 @@ trace 是 OB 唯一的「写元数据」入口，承接所有桶字段更新和�
 - pinned=1 时强制 importance=10 并做配额检查；pinned=0 仅取消标记
 - content 改写时同步重建 embedding，并对 plan 桶追加 change_log
 - resolved/digested 切换会附中文语义提示
+- 一次传多样：要么全写（合成一次落盘），要么整次报错、一样都不写。
+  值不对、超长会被截、数量超上限、和 delete 混着传，都在动手之前报错
 
 不做什么（边界）：
 - 不创建桶（那是 hold/grow/plan/letter 的事）
@@ -31,9 +33,24 @@ import math
 from typing import Optional
 
 from memory_messages import resolved_hint
-from utils import parse_bool, parse_iso_datetime, t as _t
+from bucket_manager import (
+    _MAX_DOMAIN_CHARS, _MAX_DOMAINS, _MAX_TAG_CHARS, _MAX_TAGS,
+    _MEANING_ITEM_MAX, _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS,
+)
+from utils import _BUCKET_NAME_MAX_LEN, parse_bool, parse_iso_datetime, sanitize_name, t as _t
 from .. import _runtime as rt
 from .._common import check_content_size, check_metadata_size, check_pinned_quota, resolve_citations
+
+_WHY_MAX = 500
+_STATUSES = ("active", "resolved", "abandoned")
+
+
+class _Refused(Exception):
+    """这次不能全写。动手之前抛，trace_core 接住后原样告诉调用方。"""
+
+
+def _refusal(message: str) -> str:
+    return f"{message}\n" + _t("这次一样都没写。", "Nothing was written this time.")
 
 
 async def trace_core(
@@ -129,28 +146,31 @@ async def trace_core(
     hard_delete = parse_bool(hard_delete, default=False)
     delete_reason = "" if delete_reason is None else str(delete_reason)
 
-    def _finite_float(value, default: float) -> float:
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return default
-        return numeric if math.isfinite(numeric) else default
+    bad_values: list[str] = []
 
-    def _safe_int(value, default: int) -> int:
+    def _number(label: str, value, cast, low, high):
+        """-1 = 不改。读不成数、不在范围里的记进 bad_values，不当成"没传"。"""
         try:
-            return int(value)
+            numeric = cast(value)
+            if numeric == -1 or (math.isfinite(numeric) and low <= numeric <= high):
+                return numeric
         except (TypeError, ValueError, OverflowError):
-            return default
+            pass
+        bad_values.append(_t(f"{label}={value!r}（要在 {low}~{high}）", f"{label}={value!r} (must be {low}~{high})"))
+        return -1
 
-    valence = _finite_float(valence, -1)
-    arousal = _finite_float(arousal, -1)
-    weight = _finite_float(weight, -1)
-    importance = _safe_int(importance, -1)
-    resolved = _safe_int(resolved, -1)
-    pinned = _safe_int(pinned, -1)
-    digested = _safe_int(digested, -1)
-    dont_surface = _safe_int(dont_surface, -1)
-    seed = _safe_int(seed, -1)
+    valence = _number("valence", valence, float, 0, 1)
+    arousal = _number("arousal", arousal, float, 0, 1)
+    weight = _number("weight", weight, float, 0, 1)
+    importance = _number("importance", importance, int, 1, 10)
+    resolved = _number("resolved", resolved, int, 0, 1)
+    pinned = _number("pinned", pinned, int, 0, 1)
+    digested = _number("digested", digested, int, 0, 1)
+    dont_surface = _number("dont_surface", dont_surface, int, 0, 1)
+    seed = _number("seed", seed, int, 0, 1)
+    if status and status.strip().lower() not in _STATUSES:
+        bad_values.append(_t(f"status={status!r}（要是 {'/'.join(_STATUSES)}）",
+                             f"status={status!r} (must be {'/'.join(_STATUSES)})"))
 
     metadata_err = check_metadata_size(
         bucket_id=bucket_id,
@@ -187,6 +207,41 @@ async def trace_core(
 
     if not bucket_id or not bucket_id.strip():
         return _t("请提供有效的 bucket_id。", "Please provide a valid bucket_id.")
+
+    if bad_values:
+        return _refusal(_t(f"有值不对: {'；'.join(bad_values)}", f"Invalid values: {'; '.join(bad_values)}"))
+
+    fields = dict(
+        name=name, domain=domain, valence=valence, arousal=arousal, importance=importance,
+        tags=tags, resolved=resolved, pinned=pinned, digested=digested, content=content,
+        status=status, weight=weight, dont_surface=dont_surface, why_remembered=why_remembered,
+        meaning_append=meaning_append, meaning_replace=meaning_replace,
+        media_append=media_append, media_replace=media_replace,
+        seed=seed, cited=cited, event_at=event_at,
+    )
+    given = [
+        k for k, v in {
+            **fields, "superseded_by": superseded_by, "supersede_type": supersede_type,
+            "supersede_effective_at": supersede_effective_at,
+        }.items()
+        if not (v is None or v == "" or v == -1 or (k == "media_append" and not v))
+    ]
+    if (delete or hard_delete) and given:
+        return _refusal(_t(
+            f"删除不能和别的修改一起传（{', '.join(given)}）。先改好，再单独传删除。",
+            f"Deleting can't be combined with other changes ({', '.join(given)}). "
+            "Make those changes first, then delete in a separate call.",
+        ))
+    if delete_reason and not hard_delete:
+        return _refusal(_t(
+            "delete_reason 只跟 hard_delete 一起用，单独传或跟 delete 一起传都不会被记下来。",
+            "delete_reason only works with hard_delete; it isn't recorded otherwise.",
+        ))
+    if (supersede_type or supersede_effective_at) and not superseded_by:
+        return _refusal(_t(
+            "传了 supersede_type / supersede_effective_at，但没传 superseded_by（被哪条取代）。",
+            "supersede_type / supersede_effective_at need superseded_by (the bucket that replaces this one).",
+        ))
 
     # --- Delete 模式（F-10：软删除，移入 archive/ + 标 deleted_at）---
     if hard_delete:
@@ -229,65 +284,90 @@ async def trace_core(
             "trace(bucket_id, importance=...) separately.",
         )
 
-    fields = dict(
-        name=name, domain=domain, valence=valence, arousal=arousal, importance=importance,
-        tags=tags, resolved=resolved, pinned=pinned, digested=digested, content=content,
-        status=status, weight=weight, dont_surface=dont_surface, why_remembered=why_remembered,
-        meaning_append=meaning_append, meaning_replace=meaning_replace,
-        media_append=media_append, media_replace=media_replace,
-        seed=seed, cited=cited, event_at=event_at,
-    )
-    if not superseded_by:
-        return await _apply_fields(bucket_id, bucket, **fields)
-
-    # --- v3 Commit D：supersede 走自己的入口（校验类型 + 触发 derived_freshness
-    # 传播）。同时传了别的字段，那些照写；哪样没写成，回执里各说各的。---
-    note = await _mark_superseded(bucket_id, superseded_by, supersede_type, supersede_effective_at)
-    if all(v is None or v == "" or v == -1 or (k == "media_append" and not v) for k, v in fields.items()):
-        return note
-    try:
-        rest = await _apply_fields(bucket_id, bucket, **fields)
-    except Exception as e:
-        rt.logger.warning(f"trace 取代之外的字段没写成: {bucket_id}: {e}")
-        rest = str(e)
-    if not rest.startswith((_t("已修改", "Updated"), _t("已记引用", "Citations recorded"))):
-        rest = _t(f"同时传的其他内容没写成: {rest}", f"The other fields were not written: {rest}")
-    return f"{note}\n{rest}"
-
-
-async def _mark_superseded(bucket_id: str, superseded_by: str, supersede_type: str, effective_at: str) -> str:
-    """标记取代，返回回执（成败都说清楚）。"""
-    if not supersede_type:
-        return _t(
+    if superseded_by and not supersede_type:
+        return _refusal(_t(
             "标记 superseded_by 必须同时传 supersede_type"
             "（contradiction/state_transition/plan_completed/plan_abandoned 之一）。",
             "Marking superseded_by requires supersede_type too (one of "
             "contradiction/state_transition/plan_completed/plan_abandoned).",
+        ))
+    try:
+        return await _apply_fields(
+            bucket_id, bucket, superseded_by=superseded_by, supersede_type=supersede_type,
+            effective_at=supersede_effective_at, **fields,
         )
-    result = await rt.bucket_mgr.mark_superseded(
-        bucket_id, superseded_by=superseded_by,
-        supersede_type=supersede_type, effective_at=effective_at,
-    )
-    if not result.get("ok"):
-        return _t(
-            f"标记 superseded_by 失败: {result.get('error', 'unknown_error')}",
-            f"Marking superseded_by failed: {result.get('error', 'unknown_error')}",
-        )
-    return _t(
-        f"已标记记忆桶 {bucket_id} 被 {superseded_by} 取代（{supersede_type}）："
-        f"同步标记了 {result.get('marked_stale_count', 0)} 处引用为待核实。",
-        f"Marked bucket {bucket_id} as superseded by {superseded_by} ({supersede_type}): "
-        f"flagged {result.get('marked_stale_count', 0)} references as "
-        "needing review.",
-    )
+    except _Refused as refused:
+        return _refusal(str(refused))
+
+
+def _check_fits(updates: dict, meta: dict) -> None:
+    """写入层会截短、丢条目的，在这里先拦下来。"""
+    clean = rt.bucket_mgr._sanitize_text
+    problems: list[str] = []
+
+    def too_long(label: str, value: str, limit: int) -> None:
+        if len(value) > limit:
+            problems.append(_t(f"{label} 太长（{len(value)} 字，上限 {limit}）",
+                               f"{label} is too long ({len(value)} chars, max {limit})"))
+
+    def too_many(label: str, count: int, limit: int) -> None:
+        if count > limit:
+            problems.append(_t(f"{label} 太多（{count} 条，上限 {limit}）",
+                               f"{label} has too many entries ({count}, max {limit})"))
+
+    if "name" in updates:
+        too_long("name", updates["name"].strip(), _BUCKET_NAME_MAX_LEN)
+    for label, max_items, max_chars in (
+        ("tags", _MAX_TAGS, _MAX_TAG_CHARS), ("domain", _MAX_DOMAINS, _MAX_DOMAIN_CHARS),
+    ):
+        too_many(label, len(set(updates.get(label, []))), max_items)
+        for value in updates.get(label, []):
+            too_long(label, value, max_chars)
+    too_long("why_remembered", updates.get("why_remembered") or "", _WHY_MAX)
+
+    def as_list(value) -> list:
+        return value if isinstance(value, (list, tuple)) else ([value] if value else [])
+
+    replaced = as_list(updates.get("meaning"))
+    appended = [updates["meaning_append"]] if "meaning_append" in updates else []
+    for text in replaced + appended:
+        too_long("meaning", str(text or "").strip(), _MEANING_ITEM_MAX)
+    if appended or replaced:
+        kept = replaced if "meaning" in updates else as_list(meta.get("meaning"))
+        too_many("meaning", len(kept) + len(appended), _MEANING_LIST_MAX_ITEMS)
+
+    media: dict[str, list] = {}
+    for key in ("media", "media_append"):
+        given = as_list(updates.get(key))
+        too_many("media", len(given), _MEDIA_MAX_ITEMS)
+        media[key] = rt.bucket_mgr._normalize_media(given)
+        for item in given[:_MEDIA_MAX_ITEMS]:
+            wanted = {k: clean(str(v)).strip() for k, v in item.items() if v} if isinstance(item, dict) else item
+            if wanted not in media[key]:
+                problems.append(_t(f"media 有一项存不全（要有 path；只收 path/title/type/note，且别太长）: {str(item)[:80]}",
+                                   f"a media entry can't be stored in full (needs path; only path/title/type/note, "
+                                   f"within length limits): {str(item)[:80]}"))
+    if media["media_append"]:
+        kept_media = media["media"] if "media" in updates else as_list(meta.get("media"))
+        known = {m.get("path"): m for m in kept_media if isinstance(m, dict)}
+        fresh = [m for m in media["media_append"] if m["path"] not in known]
+        for m in media["media_append"]:
+            if m["path"] in known and known[m["path"]] != m:
+                problems.append(_t(f"media 里已经有 {m['path']}，追加改不了它，请用 media_replace",
+                                   f"media already has {m['path']}; append can't change it, use media_replace"))
+        too_many("media", len(kept_media) + len(fresh), _MEDIA_MAX_ITEMS)
+    if problems:
+        raise _Refused("；".join(dict.fromkeys(problems)))
 
 
 async def _apply_fields(
     bucket_id: str, bucket: dict, *, name, domain, valence, arousal, importance, tags, resolved,
     pinned, digested, content, status, weight, dont_surface, why_remembered, meaning_append,
     meaning_replace, media_append, media_replace, seed, cited, event_at,
+    superseded_by, supersede_type, effective_at,
 ) -> str:
-    """写取代之外的字段，返回回执。"""
+    """先查清每样都写得进，再合成一次写入，返回回执。写不全就抛 _Refused。"""
+    meta = bucket.get("metadata", {})
     updates: dict = {}
     if name:
         updates["name"] = name
@@ -306,22 +386,25 @@ async def _apply_fields(
     if pinned in (0, 1):
         updates["pinned"] = bool(pinned)
         if pinned == 1:
+            if importance not in (-1, 10):
+                raise _Refused(_t(
+                    f"钉选会把 importance 锁成 10，和同时传的 importance={importance} 冲突。",
+                    f"Pinning locks importance at 10, which conflicts with importance={importance}.",
+                ))
             if not bucket.get("metadata", {}).get("pinned"):
                 err = await check_pinned_quota()
                 if err:
-                    return err
+                    raise _Refused(err)
             updates["importance"] = 10
     if digested in (0, 1):
         updates["digested"] = bool(digested)
     if content:
         size_err = check_content_size(content)
         if size_err:
-            return size_err
+            raise _Refused(size_err)
         updates["content"] = content
     if status:
-        s = status.strip().lower()
-        if s in ("active", "resolved", "abandoned"):
-            updates["status"] = s
+        updates["status"] = status.strip().lower()
     if 0 <= weight <= 1:
         updates["weight"] = float(weight)
     if dont_surface in (0, 1):
@@ -333,12 +416,12 @@ async def _apply_fields(
         if seed == 1 and not bucket.get("metadata", {}).get("seed"):
             current = await rt.bucket_mgr.count_seeds()
             if current >= rt.bucket_mgr.SEED_LIMIT:
-                return _t(
+                raise _Refused(_t(
                     f"seed 已达上限 {rt.bucket_mgr.SEED_LIMIT}。"
                     "请先 trace(bucket_id, seed=0) 释放一条再设新的。",
                     f"seed limit reached ({rt.bucket_mgr.SEED_LIMIT}). "
                     "Free one up with trace(bucket_id, seed=0) before setting a new one.",
-                )
+                ))
         updates["seed"] = bool(seed)
     if event_at:
         # v3 Commit C：event_at = 事情发生的时刻，跟 created(记录进入系统
@@ -350,16 +433,16 @@ async def _apply_fields(
             try:
                 parse_iso_datetime(event_at)
             except (ValueError, TypeError):
-                return _t(
+                raise _Refused(_t(
                     f"event_at 不是合法的 ISO 8601 时间：{event_at!r}",
                     f"event_at is not a valid ISO 8601 timestamp: {event_at!r}",
-                )
+                ))
             updates["event_at"] = event_at
     why_remembered = str(why_remembered).strip()
     if why_remembered == "\\clear":
         updates["why_remembered"] = ""
     elif why_remembered:
-        updates["why_remembered"] = why_remembered[:500]
+        updates["why_remembered"] = why_remembered
 
     # --- Miss: meaning / media —— 追加是日常操作，整体替换只用于纠错/清理 ---
     if meaning_append.strip():
@@ -371,7 +454,14 @@ async def _apply_fields(
     if media_replace is not None:
         updates["media"] = media_replace
 
-    if not updates:
+    _check_fits(updates, meta)
+    if cited:
+        unknown = [c for c in dict.fromkeys(x.strip() for x in cited.split(",")) if c and not await rt.bucket_mgr.get(c)]
+        if unknown:
+            raise _Refused(_t(f"cited 里有不存在的桶: {', '.join(unknown)}",
+                              f"cited has unknown buckets: {', '.join(unknown)}"))
+
+    if not updates and not superseded_by:
         # cited 可以是本次 trace() 调用唯一想做的事（"什么都没改，只是想标记
         # 这条记忆被用到了"）——不该被"没有任何字段需要修改"挡掉。
         if cited:
@@ -398,9 +488,27 @@ async def _apply_fields(
             history = append_plan_change_log(history, "edit")
         updates["change_log"] = history
 
-    success = await rt.bucket_mgr.update(bucket_id, **updates)
-    if not success:
-        return _t(f"修改失败: {bucket_id}", f"Update failed: {bucket_id}")
+    superseded_note = ""
+    if superseded_by:
+        # 取代和其余字段合成同一次落盘；校验不过时什么都不写。
+        result = await rt.bucket_mgr.mark_superseded(
+            bucket_id, superseded_by=superseded_by, supersede_type=supersede_type,
+            effective_at=effective_at, also=updates,
+        )
+        if not result.get("ok"):
+            raise _Refused(_t(
+                f"标记 superseded_by 失败: {result.get('error', 'unknown_error')}",
+                f"Marking superseded_by failed: {result.get('error', 'unknown_error')}",
+            ))
+        superseded_note = _t(
+            f"已标记记忆桶 {bucket_id} 被 {superseded_by} 取代（{supersede_type}）："
+            f"同步标记了 {result.get('marked_stale_count', 0)} 处引用为待核实。",
+            f"Marked bucket {bucket_id} as superseded by {superseded_by} ({supersede_type}): "
+            f"flagged {result.get('marked_stale_count', 0)} references as "
+            "needing review.",
+        )
+    elif not await rt.bucket_mgr.update(bucket_id, **updates):
+        raise _Refused(_t(f"修改失败: {bucket_id}", f"Update failed: {bucket_id}"))
 
     # v3 Commit B：trace.meaning_append 是设计定稿"字段白名单"里的强信号之一
     # （跟 hold 追加、citation_credit 同级）。这里精确判断"这次调用是否真的
@@ -426,6 +534,8 @@ async def _apply_fields(
         from .._common import plan_related_untouched_note
         related_note = plan_related_untouched_note(bucket.get("metadata", {}))
 
+    if "name" in updates:
+        updates["name"] = sanitize_name(updates["name"])  # 标点会被去掉，回执写真正存下的名字
     _display_updates = {
         k: v for k, v in updates.items()
         if k not in ("content", "meaning_append", "meaning", "media_append", "media")
@@ -463,5 +573,9 @@ async def _apply_fields(
         changed += digested_hidden if updates["digested"] else digested_unhidden
     if cited_recorded:
         changed += (", " if changed else "") + f"cited={','.join(cited_recorded)}"
+    if cited and not cited_recorded:
+        changed += (", " if changed else "") + _t("cited 没记上（记账失败）", "cited not recorded (bookkeeping failed)")
+    if not changed:
+        return superseded_note
     receipt = _t(f"已修改记忆桶 {bucket_id}: {changed}", f"Updated bucket {bucket_id}: {changed}")
-    return f"{receipt}\n{related_note}" if related_note else receipt
+    return "\n".join(x for x in (superseded_note, receipt, related_note) if x)

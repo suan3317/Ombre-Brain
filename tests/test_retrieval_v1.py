@@ -1,4 +1,5 @@
 """衰减修订 v1 段 3：检索不看搜到过几次、上次什么时候搜到；变老不影响搜不搜得到；迟到的旧召回盖不掉清零。"""
+import itertools
 import asyncio
 import math
 from datetime import datetime, timedelta
@@ -309,6 +310,17 @@ def test_ties_go_to_importance_then_newer_then_id(bucket_mgr):
         [{"id": i, "score": s} for i, s, _, _ in rows], {i: (-m, -t, i) for i, _, m, t in rows})
     # e、d 离第一名 1.1 分，不算同分：再重要也不越过去
     assert [b["id"] for b in order] == ["c", "b", "a", "d", "e"]
+
+
+def test_tie_groups_do_not_depend_on_input_order(bucket_mgr):
+    # 91.6、90.8、90 相邻都不到 1 分，首尾却不是同分：以组内最高分为准，90 另起一组
+    rows = [("x", 90.0, 10), ("y", 90.8, 9), ("z", 91.6, 1), ("w", 90.0, 10), ("v", 89.5, 10)]
+    ties = {i: (-m, 0.0, i) for i, _, m in rows}
+    seen = {
+        tuple(b["id"] for b in bucket_mgr._order_by_relevance([{"id": i, "score": s} for i, s, _ in p], ties))
+        for p in itertools.permutations(rows)
+    }
+    assert seen == {("y", "z", "v", "w", "x")}
 
 
 # ---------- 多个词：看稀有度，允许空手 ----------

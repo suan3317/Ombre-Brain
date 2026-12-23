@@ -584,8 +584,8 @@ class TestMigrateLegacyClaimIndex:
         assert len(stats["candidates"]) == 1
 
 
-class TestSupersedeWithOtherFields:
-    """取代照做，同时传的别的也照写；没写成的回执里要说。"""
+class TestTraceWritesAllOrNothing:
+    """一次传多样：要么全写，要么整次报错、一样都不写。"""
 
     async def _pair(self, bucket_mgr):
         install_runtime(bucket_mgr)
@@ -594,8 +594,15 @@ class TestSupersedeWithOtherFields:
         return old, new
 
     @pytest.mark.asyncio
-    async def test_everything_sent_along_is_written_and_reported(self, bucket_mgr):
+    async def test_everything_sent_along_is_written_in_one_go(self, bucket_mgr, monkeypatch):
         old, new = await self._pair(bucket_mgr)
+        writes, real = [], bucket_mgr.update
+
+        async def counted(bid, **kw):
+            writes.append(kw)
+            return await real(bid, **kw)
+
+        monkeypatch.setattr(bucket_mgr, "update", counted)
         out = await trace_core(old, superseded_by=new, supersede_type="contradiction",
                                content="旧结论，补一句", meaning_append="后来改了", tags="甲,乙")
         b = await bucket_mgr.get(old)
@@ -603,22 +610,61 @@ class TestSupersedeWithOtherFields:
         assert "补一句" in b["content"] and b["metadata"]["tags"] == ["甲", "乙"]
         assert "后来改了" in str(b["metadata"]["meaning"])
         assert "取代" in out and "content=已替换" in out and "meaning=已追加一条" in out
+        assert sum("superseded_by" in w or "content" in w or "tags" in w for w in writes) == 1
 
     @pytest.mark.asyncio
     async def test_alone_says_nothing_about_other_fields(self, bucket_mgr):
         old, new = await self._pair(bucket_mgr)
         out = await trace_core(old, superseded_by=new, supersede_type="contradiction")
-        assert "取代" in out and "没写成" not in out and "\n" not in out
+        assert "取代" in out and "没写" not in out and "\n" not in out
 
     @pytest.mark.asyncio
-    async def test_each_failure_is_named(self, bucket_mgr):
+    @pytest.mark.parametrize("bad", [
+        {"superseded_by": "nope", "supersede_type": "contradiction"},
+        {"superseded_by": "NEW", "supersede_type": "瞎写"},
+        {"superseded_by": "NEW"},
+        {"supersede_type": "contradiction"},
+        {"superseded_by": "NEW", "supersede_type": "contradiction", "event_at": "不是时间"},
+        {"valence": 2}, {"importance": 11}, {"resolved": 5}, {"weight": "很重"}, {"status": "差不多"},
+        {"why_remembered": "长" * 501},
+        {"tags": ",".join(f"t{i}" for i in range(65))},
+        {"meaning_replace": ["长" * 2001]},
+        {"media_append": [{"title": "没有路径"}]},
+        {"media_append": [{"path": "a.png", "note": "长" * 501}]},
+        {"cited": "nope"},
+        {"pinned": 1, "importance": 3},
+        {"delete": True},
+        {"delete_reason": "不要了"},
+    ])
+    async def test_one_bad_part_stops_the_whole_call(self, bucket_mgr, bad):
         old, new = await self._pair(bucket_mgr)
-        out = await trace_core(old, superseded_by="nope", supersede_type="contradiction", meaning_append="照写")
-        meta = (await bucket_mgr.get(old))["metadata"]
-        assert "superseded_by 失败" in out and "meaning=已追加一条" in out
-        assert not meta.get("superseded_by") and "照写" in str(meta["meaning"])
-        out = await trace_core(old, superseded_by=new, supersede_type="contradiction",
-                               meaning_append="这句没写", event_at="不是时间")
-        meta = (await bucket_mgr.get(old))["metadata"]
-        assert meta["superseded_by"] == new and "同时传的其他内容没写成" in out
-        assert "这句没写" not in str(meta["meaning"])
+        path = bucket_mgr._find_bucket_file(old)
+        with open(path, "rb") as f:
+            before = f.read()
+        bad = {k: new if v == "NEW" else v for k, v in bad.items()}
+        out = await trace_core(old, **{"meaning_append": "这句", "name": "改名", **bad})
+        assert "这次一样都没写" in out
+        assert bucket_mgr._find_bucket_file(old) == path
+        with open(path, "rb") as f:
+            assert f.read() == before
+
+    @pytest.mark.asyncio
+    async def test_full_meaning_list_refuses_instead_of_dropping_the_new_one(self, bucket_mgr):
+        old, _ = await self._pair(bucket_mgr)
+        await bucket_mgr.update(old, meaning=[f"第{i}条" for i in range(50)])
+        out = await trace_core(old, meaning_append="第五十一条")
+        assert "meaning 太多" in out and "这次一样都没写" in out
+
+    @pytest.mark.asyncio
+    async def test_media_append_cannot_silently_skip_a_changed_note(self, bucket_mgr):
+        old, _ = await self._pair(bucket_mgr)
+        await trace_core(old, media_append=[{"path": "a.png", "note": "甲"}])
+        out = await trace_core(old, media_append=[{"path": "a.png", "note": "乙"}])
+        assert "media_replace" in out and "这次一样都没写" in out
+
+    @pytest.mark.asyncio
+    async def test_receipt_shows_the_name_actually_stored(self, bucket_mgr):
+        old, _ = await self._pair(bucket_mgr)
+        out = await trace_core(old, name="第一天：海边")
+        assert "name=第一天海边" in out
+        assert (await bucket_mgr.get(old))["metadata"]["name"] == "第一天海边"

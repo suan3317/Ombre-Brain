@@ -2663,10 +2663,14 @@ class BucketManager:
         return marked
 
     async def mark_superseded(
-        self, bucket_id: str, *, superseded_by: str, supersede_type: str, effective_at: str = ""
+        self, bucket_id: str, *, superseded_by: str, supersede_type: str, effective_at: str = "",
+        also: dict | None = None,
     ) -> dict:
-        """把 bucket_id 标记为被 superseded_by 取代。旧正文不改（updates 里
-        没有 content）；处置人工——这是显式调用，不是自动检测。
+        """把 bucket_id 标记为被 superseded_by 取代。标记本身不改旧正文；
+        处置人工——这是显式调用，不是自动检测。
+
+        also = 同一次要写的其他字段（trace 一起传的），合成一次落盘：
+        要么都写进去，要么 ok=False 什么都没写。
 
         Returns: {"ok", "superseded_by", "marked_stale_count", "error"(可选)}
         """
@@ -2684,7 +2688,7 @@ class BucketManager:
         if not new_bucket:
             return {"ok": False, "error": f"新事实桶不存在: {superseded_by}"}
 
-        updates: dict = {"superseded_by": superseded_by, "supersede_type": supersede_type}
+        updates: dict = {**(also or {}), "superseded_by": superseded_by, "supersede_type": supersede_type}
         if effective_at:
             updates["supersede_effective_at"] = effective_at
         ok = await self.update(bucket_id, **updates)
