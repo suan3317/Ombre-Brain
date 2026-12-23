@@ -8,6 +8,8 @@ BM25Index 由 BucketManager 持有，写操作后脏标记，search() 时懒重�
 from __future__ import annotations
 
 import logging
+import math
+from collections import Counter
 
 logger = logging.getLogger("ombre_brain.bm25")
 
@@ -52,10 +54,16 @@ class BM25Index:
     def __init__(self):
         self._index = None          # BM25Okapi instance or None
         self._ids: list[str] = []
+        self._df: Counter = Counter()  # 每个词出现在几条里
 
     @property
     def available(self) -> bool:
         return _BM25_AVAILABLE
+
+    @property
+    def ready(self) -> bool:
+        """索引建好了没有。建好了还没命中，就是真的没对上，该按 0 分算。"""
+        return self._index is not None
 
     def build(self, buckets: list[dict]) -> None:
         """重建索引。文档 = name + content[:1200] + tags + domain 拼接后分词。"""
@@ -80,9 +88,14 @@ class BM25Index:
         else:
             self._index = None
         self._ids = ids
+        self._df = Counter(t for tokens in corpus for t in set(tokens))
 
     def score(self, query: str) -> dict[str, float]:
-        """返回 {bucket_id: normalized_bm25_score}，最高分 = 1.0，无命中返回 {}。"""
+        """返回 {bucket_id: 0~1}，无命中返回 {}。
+
+        先按本次最高分归一，再乘"这句话里的词它对上了多少"（按稀有度算份量，库里
+        没有的词份量最重）。不乘的话，只沾到一个常见词的那条也会是满分。
+        """
         if not _BM25_AVAILABLE or self._index is None:
             return {}
         tokens = _tokenize(query)
@@ -92,4 +105,12 @@ class BM25Index:
         max_s = float(raw.max()) if raw.size > 0 else 0.0
         if max_s <= 0:
             return {}
-        return {bid: float(s) / max_s for bid, s in zip(self._ids, raw) if s > 0}
+        rarity = {t: math.log((len(self._ids) + 1) / (self._df[t] + 1)) for t in set(tokens)}
+        whole = sum(rarity.values())
+        if whole <= 0:  # 每个词都满库都有：分不出谁更对题
+            return {}
+        return {
+            bid: float(s) / max_s * sum(w for t, w in rarity.items() if t in freqs) / whole
+            for bid, s, freqs in zip(self._ids, raw, self._index.doc_freqs)
+            if s > 0
+        }

@@ -210,11 +210,13 @@ _RIPPLE_BOOST = 0.3        # 唤醒时 activation_count 增量
 
 # --- search 评分 ---
 _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，不窄化候选集）
-_DEFAULT_PASS_SCORE = 42       # 搜得到的最低分（0~100，不含时间和重要度）
+_DEFAULT_PASS_SCORE = 38       # 搜得到的最低分（0~100，不含时间和重要度）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，同分才看重要度、再看新旧
-_LITERAL_MATCH_BONUS = 25.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
+_RARE_WORD_MAX_BUCKETS = 3     # 多词检索里，一个词最多出现在这么多条里才算少见词
+_RARE_WORD_BONUS = 25.0        # 对上少见词的加分上限，按对上的词的稀有度给
+_LITERAL_MATCH_BONUS = 40.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
 # topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
 # bucket_scoring.py（search() 和 _calc_*_score 兼容 wrapper 都从那边导入）。
@@ -2022,18 +2024,42 @@ class BucketManager:
         # 脏且没人在重建 → 起一个后台重建；本次查询用「当前索引」打分（首次为空，
         # 之后是上一版，略旧但有效）。向量+模糊+字面召回仍在，单次查询不会因 BM25 卡住。
         bm25_scores: dict[str, float] = {}
+        bm25_on = False
         if self._bm25 is not None:
             if self._bm25_dirty and not self._bm25_rebuilding:
                 self._bm25_rebuilding = True
                 asyncio.create_task(self._rebuild_bm25_async(all_buckets))
             try:
                 bm25_scores = self._bm25.score(query)
+                bm25_on = self._bm25.ready
             except Exception as e:
                 logger.warning(f"[bm25] score 失败，本次跳过 BM25 维度: {e}")
                 bm25_scores = {}
 
         # --- Layer 2: weighted multi-dim ranking ---
         # --- 第二层：多维加权精排 ---
+        def hay_of(b: dict) -> str:
+            m = b.get("metadata", {})
+            return " ".join([
+                str(m.get("name", "")),
+                " ".join(str(t) for t in (m.get("tags") or [])),
+                " ".join(str(d) for d in (m.get("domain") or [])),
+                b.get("content", "") or "",
+            ]).lower()
+
+        # 空格隔开的多个词：每个词在全库几条里有，决定它有多稀有。
+        words = [w for w in dict.fromkeys(q_norm.split()) if len(w) >= 2]
+        rarity: dict[str, float] = {}
+        rare: set[str] = set()
+        if len(words) > 1:
+            hays = [hay_of(b) for b in all_buckets]
+            for w in words:
+                df = sum(w in h for h in hays)
+                rarity[w] = math.log((len(hays) + 1) / (df + 1))
+                if df <= _RARE_WORD_MAX_BUCKETS:
+                    rare.add(w)
+        rarity_sum = sum(rarity.values())
+
         scored = []
         ties: dict[str, tuple] = {}
         for bucket in candidates:
@@ -2041,15 +2067,16 @@ class BucketManager:
 
             try:
                 # 字面命中：查询串原样出现在 name/tags/domain/正文 → 召回保障 + 排序加分
-                literal_hit = False
+                literal_hit = rare_hit = False
+                word_bonus = 0.0
                 if q_norm:
-                    hay = " ".join([
-                        str(meta.get("name", "")),
-                        " ".join(str(t) for t in (meta.get("tags") or [])),
-                        " ".join(str(d) for d in (meta.get("domain") or [])),
-                        bucket.get("content", "") or "",
-                    ]).lower()
+                    hay = hay_of(bucket)
                     literal_hit = q_norm in hay
+                    hit_words = [w for w in rarity if w in hay]
+                    # 任一词对上不算数，至少要有一个少见词；满库都有的词份量接近 0。
+                    rare_hit = any(w in rare for w in hit_words)
+                    if hit_words and rarity_sum > 0:
+                        word_bonus = _RARE_WORD_BONUS * sum(rarity[w] for w in hit_words) / rarity_sum
 
                 # Dim 1: topic relevance (fuzzy text, 0~1)
                 topic_score = self._calc_topic_score(query, bucket)
@@ -2078,7 +2105,7 @@ class BucketManager:
                     total += semantic_score * self.w_semantic
                     weight_sum += self.w_semantic
                 # Dim 6: BM25 TF-IDF 关键词分（rank_bm25+jieba，软依赖，缺包时 bm25_scores={}）
-                if bm25_scores:
+                if bm25_on:
                     total += bm25_scores.get(bucket["id"], 0.0) * self.w_bm25
                     weight_sum += self.w_bm25
                 # 过不过线只看对不对题。时间掺进来，她每来一天老记忆就低一点，线定多少
@@ -2092,11 +2119,13 @@ class BucketManager:
                 # 用户显式搜的词必须召回，故 literal_hit 直接放行（OR），并给排序加分。
                 if literal_hit:
                     normalized = min(100.0, normalized + _LITERAL_MATCH_BONUS)
+                else:
+                    normalized = min(100.0, normalized + word_bonus)
 
                 # Threshold check uses raw (pre-penalty) score so resolved buckets
                 # 阈值用原始分数判定，确保 resolved 桶在关键词命中时仍可被搜出
                 # remain reachable by keyword (penalty applied only to ranking).
-                text_match = pass_score >= self.pass_score or literal_hit
+                text_match = pass_score >= self.pass_score or literal_hit or rare_hit
                 semantic_match = (
                     semantic_score is not None
                     and semantic_score >= _VECTOR_RECALL_THRESHOLD

@@ -174,7 +174,7 @@ scoring_weights:
 
 # --- Fuzzy matching / 模糊匹配参数 ---
 matching:
-  pass_score: 42                  # Minimum match score, time and importance excluded (0-100) / 搜得到的最低分，不含时间和重要度
+  pass_score: 38                  # Minimum match score, time and importance excluded (0-100) / 搜得到的最低分，不含时间和重要度
   max_results: 5                  # Max results per search / 单次搜索最多返回条数
 
 # --- Surfacing defaults / 浮现默认参数 ---

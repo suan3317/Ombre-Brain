@@ -114,7 +114,7 @@ def test_old_threshold_in_the_live_config_is_not_read(test_config):
     from bucket_manager import BucketManager
 
     test_config["matching"] = {"fuzzy_threshold": 50}
-    assert BucketManager(test_config).pass_score == 42
+    assert BucketManager(test_config).pass_score == 38
 
 
 # ---------- 没用上的次数：先后不乱 ----------
@@ -309,3 +309,43 @@ def test_ties_go_to_importance_then_newer_then_id(bucket_mgr):
         [{"id": i, "score": s} for i, s, _, _ in rows], {i: (-m, -t, i) for i, _, m, t in rows})
     # e、d 离第一名 1.1 分，不算同分：再重要也不越过去
     assert [b["id"] for b in order] == ["c", "b", "a", "d", "e"]
+
+
+# ---------- 多个词：看稀有度，允许空手 ----------
+async def _library(bucket_mgr):
+    bucket_mgr.external_change_poll_seconds = 0
+    ids = [await bucket_mgr.create(content=f"她今天回来以后说了第{n}件小事", importance=5, domain=["日常"]) for n in range(8)]
+    ids.append(await bucket_mgr.create(content="她把钥匙藏在蓝色陶罐后面", importance=1, domain=["日常"]))
+    bucket_mgr._bm25 = bucket_mgr._build_bm25_index(await bucket_mgr.list_all())
+    bucket_mgr._bm25_dirty = False
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_rare_word_gets_in_common_word_does_not(bucket_mgr):
+    ids = await _library(bucket_mgr)
+    bucket_mgr.pass_score = 100  # 只看字面这条路
+    assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 今天")] == [ids[-1]]
+    assert await _ranked(bucket_mgr, "今天 小事") == []
+
+
+@pytest.mark.asyncio
+async def test_nothing_in_the_library_returns_nothing(bucket_mgr):
+    await _library(bucket_mgr)
+    assert await _ranked(bucket_mgr, "量子力学 潜水艇") == []
+
+
+@pytest.mark.asyncio
+async def test_touching_one_common_word_is_not_a_full_keyword_score(bucket_mgr):
+    ids = await _library(bucket_mgr)
+    scores = bucket_mgr._bm25.score("今天 量子力学 潜水艇")
+    assert max(scores.values(), default=0) < 0.3
+    assert bucket_mgr._bm25.score("蓝色陶罐")[ids[-1]] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_whole_phrase_beats_scattered_words(bucket_mgr):
+    bucket_mgr.external_change_poll_seconds = 0
+    whole = await bucket_mgr.create(content="那天门口写着 蓝色陶罐 旧钥匙 五个字", importance=1, domain=["日常"])
+    apart = await bucket_mgr.create(content="旧钥匙放在桌上，旁边是蓝色陶罐", importance=10, domain=["日常"])
+    assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 旧钥匙")] == [whole, apart]
