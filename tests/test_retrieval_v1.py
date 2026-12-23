@@ -165,3 +165,88 @@ async def test_streak_steps_4_5_9_10(bucket_mgr, test_config):
     assert value[4] == pytest.approx(4 * math.exp(-0.025 * 20))
     assert value[5] == value[9] == pytest.approx(4 * math.exp(-0.05 * 20))
     assert value[10] == pytest.approx(value[9] * 7 / 8)
+
+
+# ---------- 长期不变量：时间不参与准入；完整 id 和字面命中不受过线分影响 ----------
+@pytest.mark.asyncio
+async def test_exact_id_and_literal_hits_ignore_the_pass_score(bucket_mgr):
+    ids = await _three(bucket_mgr)
+    bucket_mgr.pass_score = 100
+    assert [b["id"] for b in await bucket_mgr.search(ids[1])] == [ids[1]]
+    assert [b["id"] for b in await bucket_mgr.search("纸箱")] == [ids[1]]
+    assert await bucket_mgr.search("海边搬家") == []  # 不是原字，就真的被线挡住
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score", [0, 45, 80, 100])
+async def test_time_never_decides_who_gets_in_at_any_pass_score(bucket_mgr, score):
+    bucket_mgr.external_change_poll_seconds = 0
+    bucket_mgr.pass_score = score
+    ids = await _three(bucket_mgr)
+    fresh = {i for i, _ in await _ranked(bucket_mgr)}
+    came_every_day(bucket_mgr)
+    for i in ids:
+        _write(bucket_mgr, i, created=_ago(900))
+    assert {i for i, _ in await _ranked(bucket_mgr)} == fresh
+
+
+@pytest.mark.asyncio
+async def test_least_important_memory_is_found_by_its_own_words(bucket_mgr):
+    bucket_mgr.external_change_poll_seconds = 0
+    came_every_day(bucket_mgr)
+    bid = await bucket_mgr.create(
+        content="那天在旧书店门口等雨停，借了一把蓝格子伞", name="小事", importance=1, domain=["测试"]
+    )
+    _write(bucket_mgr, bid, created=_ago(900), semantic_unused_streak=10, resolved=True)
+    bucket_mgr.pass_score = 100
+    assert bid in {b["id"] for b in await bucket_mgr.search("蓝格子伞")}
+
+
+# ---------- 设置页「过线分」 ----------
+@pytest.mark.asyncio
+async def test_pass_score_setting_takes_effect_at_once_and_zero_stays_zero(bucket_mgr, monkeypatch, tmp_path):
+    import json
+
+    import yaml
+
+    import utils
+    from web import config_api
+
+    path = tmp_path / "config.yaml"
+    path.write_text("matching:\n  fuzzy_threshold: 50\n", encoding="utf-8")
+    monkeypatch.setattr(config_api.sh, "_require_auth", lambda _request: None)
+    monkeypatch.setattr(config_api.sh, "config", {"matching": {"fuzzy_threshold": 50}})
+    monkeypatch.setattr(config_api.sh, "bucket_mgr", bucket_mgr, raising=False)
+    monkeypatch.setattr(utils, "config_file_path", lambda: str(path))
+    routes = {}
+
+    class Mcp:
+        def custom_route(self, route, methods):
+            return lambda fn: routes.update({(m, route): fn for m in methods}) or fn
+
+    config_api.register(Mcp())
+
+    class Req:
+        headers: dict = {}
+        query_params: dict = {}
+
+        def __init__(self, body=None):
+            self._body = body
+
+        async def json(self):
+            return self._body
+
+    async def save(value):
+        res = await routes[("POST", "/api/config")](Req({"matching": {"pass_score": value}, "persist": True}))
+        assert res.status_code == 200
+        shown = json.loads((await routes[("GET", "/api/config")](Req())).body)["matching"]["pass_score"]
+        return shown, bucket_mgr.pass_score, yaml.safe_load(path.read_text(encoding="utf-8"))["matching"]
+
+    await _three(bucket_mgr)
+    assert await save(100) == (100, 100, {"fuzzy_threshold": 50, "pass_score": 100})
+    assert await _ranked(bucket_mgr) == []
+    assert await save(0) == (0, 0, {"fuzzy_threshold": 50, "pass_score": 0})
+    assert len(await _ranked(bucket_mgr)) == 3
+    for bad in (None, "", "abc", "nan"):
+        assert (await save(bad))[1] == 0
+    assert (await save(140))[1] == 100

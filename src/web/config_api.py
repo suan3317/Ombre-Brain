@@ -65,6 +65,15 @@ _USE_CURRENT_SENTINELS = {
 }
 
 
+def _parse_pass_score(raw) -> float | None:
+    """matching.pass_score 的取值：0 就是 0；空着或不是有限数字返回 None，调用方保持原值。范围 0-100。"""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(100.0, value)) if math.isfinite(value) else None
+
+
 def _norm_provider_url(url: str) -> str:
     """比较 base_url 用：去空白、去尾部斜杠。"""
     return str(url or "").strip().rstrip("/")
@@ -232,6 +241,7 @@ def register(mcp) -> None:
                 "dreamer_aliases": list(sh.config.get("dream", {}).get("dreamer_aliases") or []),
             },
             "merge_threshold": sh.config.get("merge_threshold", 75),
+            "matching": {"pass_score": getattr(getattr(sh, "bucket_mgr", None), "pass_score", None)},
             "transport": sh.config.get("transport", "stdio"),
             "buckets_dir": sh.config.get("buckets_dir", ""),
             # MCP OAuth 鉴权开关。默认 true（强制 OAuth）。前端「⑥ MCP 连接」面板用它
@@ -415,6 +425,18 @@ def register(mcp) -> None:
             except (TypeError, ValueError):
                 pass
 
+        # --- 过线分（搜得到的最低分，不含时间分）：改完当场生效，不用重启 ---
+        pass_score = None
+        if isinstance(body.get("matching"), dict):
+            pass_score = _parse_pass_score(body["matching"].get("pass_score"))
+        if pass_score is not None:
+            mt = sh.config.get("matching")
+            if not isinstance(mt, dict):
+                mt = sh.config["matching"] = {}
+            mt["pass_score"] = pass_score
+            sh.bucket_mgr.pass_score = pass_score
+            updated.append("matching.pass_score")
+
         # --- MCP OAuth 鉴权开关（mcp_require_auth）---
         # 注意：该值在进程启动时被读入 server.py 的 MCP 鉴权中间件闭包，运行时改
         # sh.config 不会即时生效，必须 persist 到 config.yaml 后重启进程才真正切换。
@@ -514,6 +536,13 @@ def register(mcp) -> None:
                         save_config["merge_threshold"] = int(body["merge_threshold"])
                     except (TypeError, ValueError):
                         pass
+
+                if pass_score is not None:
+                    sc_mt = save_config.setdefault("matching", {})
+                    if not isinstance(sc_mt, dict):
+                        sc_mt = {}
+                        save_config["matching"] = sc_mt
+                    sc_mt["pass_score"] = pass_score
 
                 if mcp_auth_value is not None:
                     save_config["mcp_require_auth"] = mcp_auth_value
