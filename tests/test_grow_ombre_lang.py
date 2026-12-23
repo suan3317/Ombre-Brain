@@ -66,7 +66,7 @@ async def test_en_grow_items_empty_has_no_chinese_characters(monkeypatch):
     out = await grow_dispatch(items=["   "])
 
     assert not _CJK_RE.search(out)
-    assert out == "items is empty or all invalid, no bucket created."
+    assert out == "items #1 is empty\nNothing was written this time."
 
 
 def test_zh_default_grow_dispatch_empty_content_unaffected(monkeypatch):

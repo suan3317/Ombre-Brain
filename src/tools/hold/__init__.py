@@ -8,7 +8,7 @@ hold 是「我把这件事/这个感受存进我的记忆」。这个文件按�
 core（普通存入 + 自动合并）。
 
 关键行为：
-- null-safe 兜底；先做 content / 字节上限校验，再分支
+- null-safe 兜底；先查 content / 上限 / 数值，写不全就整次报错，再分支
 - feel=True / pinned=True 是互斥分支，否则走 core
 - core 写完后 fire-and-forget 触发疑似重复扫描；像是完成了的 plan 只在回执里提示
 
@@ -32,6 +32,7 @@ from .._common import (
     enforce_high_importance_quota,
     enforce_pinned_quota,
 )
+from .._fits import Fits, check_fits
 from .feel import store_feel
 from .pinned import store_pinned
 from .core import store_core
@@ -69,12 +70,10 @@ async def dispatch(
         arousal = -1
     if why_remembered is None:
         why_remembered = ""
-    why_remembered = str(why_remembered).strip()[:500]
+    why_remembered = str(why_remembered).strip()
     if meaning is None:
         meaning = ""
     meaning = str(meaning).strip()
-    if media is not None and not isinstance(media, list):
-        media = None
     if cited is None:
         cited = ""
     cited = str(cited).strip()
@@ -84,18 +83,13 @@ async def dispatch(
             "测试数据不能创建为 pinned 或 feel；请使用普通测试桶。",
             "Test data can't be created as pinned or feel; use a plain test bucket.",
         )
-    try:
-        importance = int(importance)
-    except (TypeError, ValueError, OverflowError):
-        importance = 5
-    try:
-        valence = float(valence)
-    except (TypeError, ValueError, OverflowError):
-        valence = -1
-    try:
-        arousal = float(arousal)
-    except (TypeError, ValueError, OverflowError):
-        arousal = -1
+    fits = Fits()
+    importance = fits.number("importance", importance, int, 1, 10, unset=None)
+    valence = fits.number("valence", valence, float, 0, 1)
+    arousal = fits.number("arousal", arousal, float, 0, 1)
+    if media is not None and not isinstance(media, list):
+        fits.add('media 要是列表，每项写 {"path": …}', 'media must be a list of {"path": …}')
+        media = None
 
     metadata_err = check_metadata_size(
         tags=tags,
@@ -127,9 +121,20 @@ async def dispatch(
     if err:
         return err
 
-    # importance 越界 clamp 由 bucket_manager 接管（OB-W001 自动 push 到 channel）；
-    # 这里仅做一次软 clamp 便于配额判断。
-    importance = max(1, min(10, importance))
+    if isinstance(tags, list):
+        extra_tags = [str(t).strip() for t in tags if t]
+    else:
+        extra_tags = [t.strip() for t in str(tags).split(",") if t.strip()]
+    source_bucket = str(source_bucket).strip()
+    # feel 自己还要占一个系统标签的位子
+    check_fits({
+        "tags": extra_tags + (["__feel__"] if feel else []), "why_remembered": why_remembered,
+        "meaning": meaning, "media": media,
+    }, {}, fits)
+    if feel and source_bucket and not await rt.bucket_mgr.get(source_bucket):
+        fits.add(f"source_bucket 找不到这条记忆: {source_bucket}", f"source_bucket not found: {source_bucket}")
+    if fits.problems:
+        return fits.refusal()
 
     # pinned 配额检查（OB-W004 软警告 / OB-I002 自动退出）
     if pinned and not feel:
@@ -139,45 +144,11 @@ async def dispatch(
     if not pinned and not feel:
         importance = await enforce_high_importance_quota(importance)
 
-    # valence/arousal 越界回退到自动打标（OB-W002 由 bucket_manager 在 clamp 时 push；
-    # 这里的 -1 咨兵语义是"她/他未传"，越界则忽略，让 LLM analyze 决定）
-    if valence != -1 and not (0 <= valence <= 1):
-        try:
-            try:
-                from errors import push_warning  # type: ignore
-            except ImportError:
-                from ..errors import push_warning  # type: ignore
-            push_warning("OB-W002", _t(
-                f"hold 入参 valence={valence} 越界，已忽略，回退到自动打标",
-                f"hold argument valence={valence} out of range, ignored, falling back to auto-tagging",
-            ))
-        except Exception:
-            pass
-        valence = -1
-    if arousal != -1 and not (0 <= arousal <= 1):
-        try:
-            try:
-                from errors import push_warning  # type: ignore
-            except ImportError:
-                from ..errors import push_warning  # type: ignore
-            push_warning("OB-W002", _t(
-                f"hold 入参 arousal={arousal} 越界，已忽略，回退到自动打标",
-                f"hold argument arousal={arousal} out of range, ignored, falling back to auto-tagging",
-            ))
-        except Exception:
-            pass
-        arousal = -1
-
-    if isinstance(tags, list):
-        extra_tags = [str(t).strip() for t in tags if t]
-    else:
-        extra_tags = [t.strip() for t in str(tags).split(",") if t.strip()]
-
-    # 所有越界/配额提醒走统一 warnings channel；server.py _with_notice 末尾自动追加。
+    # 所有配额提醒走统一 warnings channel；server.py _with_notice 末尾自动追加。
     # 这里返回值只承载业务正文。
 
     if feel:
-        if not source_bucket or not source_bucket.strip():
+        if not source_bucket:
             return _t(
                 "feel 必须指向一条原始记忆（source_bucket 不能为空）。请先用 breath_search(query=...) "
                 "找到那条桶的 bucket_id，再传入 source_bucket=id。",
@@ -198,6 +169,10 @@ async def dispatch(
         )
         return result
 
+    unused = "\n⚠️ " + _t(
+        "source_bucket 只有 feel=True 时才用，这次没记。",
+        "source_bucket is only used with feel=True; it was not recorded.",
+    ) if source_bucket else ""
     if pinned:
         result = await store_pinned(
             content=content,
@@ -209,7 +184,7 @@ async def dispatch(
             media=media,
             cited=cited,
         )
-        return result
+        return result + unused
 
     result = await store_core(
         content=content,
@@ -223,4 +198,4 @@ async def dispatch(
         test_data=test_data,
         cited=cited,
     )
-    return result
+    return result + unused

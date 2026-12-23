@@ -25,11 +25,11 @@ tools/hold/feel.py — hold(feel=True) 分支
 ========================================
 """
 
-import asyncio
 from datetime import datetime
 
 from .. import _runtime as rt
-from .._common import resolve_citations
+from utils import t as _t
+from .._common import cite
 
 
 def _build_feel_id(valence: float) -> str:
@@ -74,14 +74,18 @@ async def store_feel(
         meaning=meaning,
         media=media,
     )
+    note = ""
     if source_bucket and source_bucket.strip():
         try:
             update_kwargs: dict[str, bool | float] = {"digested": True}
             if 0 <= valence <= 1:
                 update_kwargs["model_valence"] = feel_valence
-            await rt.bucket_mgr.update(source_bucket.strip(), **update_kwargs)
+            digested = await rt.bucket_mgr.update(source_bucket.strip(), **update_kwargs)
         except Exception as e:
+            digested = False
             rt.logger.warning(f"Failed to mark source as digested / 标记已消化失败: {e}")
-    if cited:
-        asyncio.create_task(resolve_citations(cited, source=bucket_id, location="hold_feel"))
-    return f"🫧feel→{bucket_id}"
+        if not digested:
+            note = "\n⚠️ " + _t(f"感受存好了，但原来那条 {source_bucket.strip()} 没标上已消化。",
+                                f"Saved, but {source_bucket.strip()} could not be marked as digested.")
+    note += await cite(cited, source=bucket_id, location="hold_feel")
+    return f"🫧feel→{bucket_id}{note}"

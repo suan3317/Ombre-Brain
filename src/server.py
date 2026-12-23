@@ -1054,6 +1054,10 @@ async def _fz_save(name: str, content: str, append: bool, cited: str = "") -> st
         recorded = await _resolve_citations(cited, source=f"file:{rel}", location="file_save")
         if recorded:
             result += _tr(f" 已记引用: {','.join(recorded)}。", f" Citations recorded: {','.join(recorded)}.")
+        missed = [c for c in dict.fromkeys(x.strip() for x in cited.split(",")) if c and c not in recorded]
+        if missed:
+            result += _tr(f" 这些引用没记上(多半是编号不对): {','.join(missed)}。",
+                          f" Citations not recorded (likely a wrong id): {','.join(missed)}.")
     return result
 
 
@@ -1723,8 +1727,11 @@ async def wake(
 # =============================================================
 import json as _dr_json
 import secrets as _dr_secrets
+from tools._fits import Fits as _Fits
 import datetime as _dr_dt
 
+_DR_MOOD_MAX = 40
+_DR_VISIBLE_MAX = 200
 _DR_SEP = "\n----- DARKROOM CONTENT (no tool reads below this line) -----\n"
 
 
@@ -1756,15 +1763,20 @@ async def _dr_enter(note: str, mood: str, completeness: float, visible_note: str
         return "OB-DR01 空底片进不了暗房。note 不能为空。"
     if len(note.encode("utf-8")) > 512 * 1024:
         return "OB-DR02 单张底片上限 512KB。"
-    c = max(0.0, min(1.0, float(completeness if completeness is not None else 0.0)))
+    fits = _Fits()
+    c = fits.number("completeness", completeness if completeness is not None else 0.0, float, 0, 1, unset=None)
+    mood = fits.text("mood", mood, _DR_MOOD_MAX)
+    visible_note = fits.text("visible_note", visible_note, _DR_VISIBLE_MAX)
+    if fits.problems:
+        return "OB-DR04 " + fits.refusal()
     now = _dr_dt.datetime.now()
     entry_id = f"dr_{now.strftime('%Y%m%d%H%M%S')}_{_dr_secrets.token_hex(4)}"
     meta = {
         "entry_id": entry_id,
         "created": now.strftime("%Y-%m-%d %H:%M"),
-        "mood": (mood or "").strip()[:40],
+        "mood": mood,
         "completeness": c,
-        "visible_note": (visible_note or "").strip()[:200],
+        "visible_note": visible_note,
         "developed": now.strftime("%Y-%m-%d %H:%M"),
     }
     path = _dr_path(entry_id)
@@ -1815,21 +1827,24 @@ async def _dr_develop(entry_id: str, completeness: float, visible_note: str) -> 
     path = _dr_path(entry_id)
     if not os.path.isfile(path):
         return f"OB-DR03 没有这张底片: {entry_id}"
+    fits = _Fits()
+    completeness = fits.number("completeness", completeness if completeness is not None else -1, float, 0, 1)
+    visible_note = fits.text("visible_note", visible_note, _DR_VISIBLE_MAX)
+    if fits.problems:
+        return "OB-DR04 " + fits.refusal()
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         head, content = f.read().split(_DR_SEP, 1)
     meta = _dr_json.loads(head)
     old_c = meta.get("completeness")
-    if completeness is not None and completeness >= 0:
-        meta["completeness"] = max(0.0, min(1.0, float(completeness)))
-    if (visible_note or "").strip():
-        meta["visible_note"] = visible_note.strip()[:200]
+    if completeness != -1:
+        meta["completeness"] = completeness
+    if visible_note:
+        meta["visible_note"] = visible_note
     meta["developed"] = _dr_dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(_dr_json.dumps(meta, ensure_ascii=False, indent=1))
-        f.write(_DR_SEP)
-        f.write(content)
+    # 正文没有第二份，也没人读得到：先写临时文件再替换，写到一半失败底片还在
+    _atomic_write_text(path, _dr_json.dumps(meta, ensure_ascii=False, indent=1) + _DR_SEP + content)
     return (f"显影度: {old_c} -> {meta['completeness']}。"
-            + (f"\nvisible_note 更新为「{meta['visible_note']}」" if (visible_note or "").strip() else "")
+            + (f"\nvisible_note 更新为「{meta['visible_note']}」" if visible_note else "")
             + "\n想清楚之后要不要拿出来,用嘴说,不走工具。")
 
 
@@ -1938,15 +1953,18 @@ async def _pt_propose(subject: str, predicate: str, object_text: str,
     subject = (subject or "").strip().lower()
     if subject not in ("user", "ai", "relationship"):
         return "OB-PT01 subject 必须是 user / ai / relationship。"
-    predicate = (predicate or "").strip()[:80]
-    object_text = (object_text or "").strip()[:500]
-    evidence = (evidence or "").strip()[:300]
+    fits = _Fits()
+    predicate = fits.text("predicate", predicate, 80)
+    object_text = fits.text("object_text", object_text, 500)
+    evidence = fits.text("evidence", evidence, 300)
+    c = fits.number("confidence", confidence if confidence is not None else 0.5, float, 0, 1, unset=None)
+    if fits.problems:
+        return "OB-PT08 " + fits.refusal()
     if not predicate or not object_text:
         return "OB-PT02 predicate 和 object_text 不能为空。"
     if not evidence:
         return ("OB-PT03 profile_fact 必须挂证据(bucket_id、原话或场景),"
                 "不能只是随口觉得。这条规矩来自 P0 原设计:连续,不是冒犯。")
-    c = max(0.0, min(1.0, float(confidence if confidence is not None else 0.5)))
     try:
         facts = _pt_load("facts.json", [])
     except PortraitUnreadable as e:
@@ -2005,7 +2023,10 @@ async def _pt_update(target: str, tier: str, content: str) -> str:
     if target != "persona" and tier == "stable":
         return ("OB-PT06 user 和 relationship 的 stable 层只有她能写(网页 /portrait)。"
                 "你能动的是 midterm 观察层。对她的盖棺定论权不在这边,这是设计。")
-    content = (content or "").strip()[:2000]
+    fits = _Fits()
+    content = fits.text("content", content, 2000)
+    if fits.problems:
+        return "OB-PT08 " + fits.refusal()
     try:
         p = _pt_load("portrait.json", _pt_default_portrait())
     except PortraitUnreadable as e:

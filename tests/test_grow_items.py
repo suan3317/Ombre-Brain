@@ -86,7 +86,7 @@ async def test_items_share_batch_and_metadata(grow_rt):
 async def test_empty_items_creates_nothing(grow_rt):
     bucket_mgr, stub = grow_rt
     out = await grow_items(["", "   ", None])
-    assert "未创建任何桶" in out
+    assert "第 1 条是空的" in out and "这次一样都没写" in out
     assert stub.analyze_calls == 0
     assert await bucket_mgr.list_all(include_archive=False) == []
 

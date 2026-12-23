@@ -37,7 +37,6 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_PAGE_SIZE = 12
 MAX_PAGE_SIZE = 100
-_FORM_TEXT_MAX = 8000
 
 
 def _buckets_dir() -> str:
@@ -78,7 +77,7 @@ async def _read_form(request: Request) -> tuple[bytes | None, dict]:
         for key in ("title", "note", "tags", "linked_buckets", "added_by", "taken_at"):
             v = form.get(key)
             if isinstance(v, str):
-                fields[key] = v[:_FORM_TEXT_MAX]
+                fields[key] = v
         file_field = form.get("file")
         if file_field is not None and not isinstance(file_field, str):
             chunks: list[bytes] = []
@@ -98,7 +97,7 @@ async def _read_form(request: Request) -> tuple[bytes | None, dict]:
         for key in ("title", "note", "tags", "linked_buckets", "added_by", "taken_at"):
             if key in body:
                 v = body.get(key)
-                fields[key] = v if isinstance(v, list) else str(v or "")[:_FORM_TEXT_MAX]
+                fields[key] = v if isinstance(v, list) else str(v or "")
     return data, fields
 
 
@@ -205,7 +204,7 @@ def register(mcp) -> None:
         try:
             entry = _album.update_entry(_buckets_dir(), request.path_params.get("album_id", ""), **fields)
         except _album.AlbumError as e:
-            return _err(e, 404)
+            return _err(e, 400 if e.code == "OB-AL07" else 404)
         return JSONResponse({"ok": True, "entry": _album.entry_public(entry)})
 
     @mcp.custom_route("/api/album/{album_id}", methods=["DELETE"])

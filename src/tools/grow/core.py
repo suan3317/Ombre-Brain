@@ -34,8 +34,9 @@ from .._common import (
     check_content_size,
     check_grow_items_payload,
     check_duplicate_for,
-    resolve_citations,
+    cite,
 )
+from .._fits import Fits
 from .._plan_hints import plan_hints
 from dehydrator import DIGEST_INPUT_LIMIT
 from utils import t as _t
@@ -119,17 +120,13 @@ async def grow_core(content: str, cited: str = "") -> str:
             )
             results.append(f"⚠️{item.get('name', '?')}")
 
-    if cited:
-        # v3 Commit B：一次 grow() 调用可能拆成多条桶，cited 是"这整次输出
-        # 用到了哪些既有记忆"，不属于批次里某一条具体的桶——用 batch_id
-        # 当 source，不挑某个 result_name 代表整批。
-        asyncio.create_task(resolve_citations(cited, source=f"grow_batch:{batch_id}", location="grow"))
     summary = _t(
         f"{len(items)}条|新{created}合{merged} batch:{batch_id}\n",
         f"{len(items)} items|new:{created} merged:{merged} batch:{batch_id}\n",
     ) + "\n".join(results)
     if embed_warnings:
         summary += f"\n⚠️ {embed_warnings[0]}"
+    summary += await cite(cited, source=f"grow_batch:{batch_id}", location="grow")
     return summary + await plan_hints(content)
 
 
@@ -146,19 +143,31 @@ async def grow_items(items: list, cited: str = "") -> str:
     if payload_err:
         return payload_err
 
-    # 规整：接受字符串条目；也容忍 {"content": "..."} 形式，取其正文。空条目丢弃。
+    # 规整：接受字符串条目；也容忍 {"content": "..."} 形式，取其正文。
+    # 有一条不对就整次报错，点名是第几条：只写一部分的话，他得自己对哪条没进去。
+    fits = Fits()
     clean: list[str] = []
-    for it in items:
+    for n, it in enumerate(items, 1):
         if isinstance(it, str):
             s = it.strip()
         elif isinstance(it, dict):
             s = str(it.get("content", "")).strip()
         else:
-            s = ""
-        if s:
-            clean.append(s)
-    if not clean:
-        return _t("items 为空或都不合法，未创建任何桶。", "items is empty or all invalid, no bucket created.")
+            s = None
+        if not s:
+            fits.add(f"items 第 {n} 条{'是空的' if s == '' else '要是一段文字'}",
+                     f"items #{n} {'is empty' if s == '' else 'must be text'}")
+            continue
+        extra = sorted(set(it) - {"content"}) if isinstance(it, dict) else []
+        if extra:
+            fits.add(f"items 第 {n} 条多了 {'、'.join(map(str, extra))}，这里只收正文",
+                     f"items #{n} has {', '.join(map(str, extra))}; only the text itself is accepted")
+        size_err = check_content_size(s)
+        if size_err:
+            fits.add(f"items 第 {n} 条：{size_err}", f"items #{n}: {size_err}")
+        clean.append(s)
+    if fits.problems:
+        return fits.refusal()
 
     batch_id = f"g_{uuid.uuid4().hex[:12]}"
     results = []
@@ -167,12 +176,8 @@ async def grow_items(items: list, cited: str = "") -> str:
     embed_warnings = []
 
     metadata_fallback = False
-    for content_str in clean:
+    for n, content_str in enumerate(clean, 1):
         try:
-            size_err = check_content_size(content_str)
-            if size_err:
-                results.append(_t(f"⚠️（{size_err}）", f"⚠️ ({size_err})"))
-                continue
             # 只打标，不改写正文；打标失败（如 API key 未配置）不应丢正文——
             # 落回本地中性元数据，与 hold 的降级行为保持一致（见 tools/hold/core.py）。
             try:
@@ -210,10 +215,8 @@ async def grow_items(items: list, cited: str = "") -> str:
                 asyncio.create_task(check_duplicate_for(result_name, content_str))
         except Exception as e:
             rt.logger.warning(f"grow items 条目处理失败 / verbatim item failed: {e}")
-            results.append("⚠️")
+            results.append(_t(f"⚠️第 {n} 条没写成（{type(e).__name__}）", f"⚠️ #{n} was not written ({type(e).__name__})"))
 
-    if cited:
-        asyncio.create_task(resolve_citations(cited, source=f"grow_batch:{batch_id}", location="grow"))
     summary = _t(
         f"{len(clean)}条(预拆分·逐字)|新{created}合{merged} batch:{batch_id}\n",
         f"{len(clean)} items (pre-split, verbatim)|new:{created} merged:{merged} batch:{batch_id}\n",
@@ -226,4 +229,5 @@ async def grow_items(items: list, cited: str = "") -> str:
             "Tagging API temporarily unavailable: content saved verbatim, no compression "
             "applied; metadata falls back to local neutral defaults.",
         )
+    summary += await cite(cited, source=f"grow_batch:{batch_id}", location="grow")
     return summary + await plan_hints("\n".join(clean))

@@ -38,6 +38,7 @@ import time
 import uuid
 
 from . import _runtime as rt
+from bucket_manager import _MAX_DOMAINS, _MAX_TAGS, _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS
 from utils import t as _t
 
 
@@ -521,13 +522,17 @@ def append_plan_change_log(old_history, action: str, **fields) -> list:
     return history
 
 
-def _room_for(meta: dict, meaning: str, media: list | None, why: str = "") -> bool:
+def _room_for(
+    meta: dict, meaning: str, media: list | None, why: str = "", tags: list | None = None, domain: list | None = None,
+) -> bool:
     """并进这条老桶，这次的感想和附件会不会被挤掉。写入层超上限会丢新来的。"""
-    from bucket_manager import _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS
 
     if meaning:
         old = meta.get("meaning") or []
         if (len(old) if isinstance(old, list) else 1) >= _MEANING_LIST_MAX_ITEMS:
+            return False
+    for key, given, limit in (("tags", tags, _MAX_TAGS), ("domain", domain, _MAX_DOMAINS)):
+        if len(set(meta.get(key) or []) | set(given or [])) > limit:
             return False
     old_why = str(meta.get("why_remembered") or "").strip()
     if why.strip() and old_why and old_why != why.strip():
@@ -608,7 +613,9 @@ async def _merge_into(
         # --- 不合并到钉选/保护桶；老桶放不下这次的感想/附件/理由也不合并，另存一条 ---
         if meta.get("type") in ("feel", "plan", "letter", "i"):
             return False  # 信、计划、感受、自我认知各是各的，不往里接事件
-        if meta.get("pinned") or meta.get("protected") or not _room_for(meta, meaning, media, why_remembered):
+        if meta.get("pinned") or meta.get("protected") or not _room_for(
+            meta, meaning, media, why_remembered, tags, domain,
+        ):
             return False
         old_text = bucket["content"].rstrip()
         new_text = content.strip()
@@ -784,6 +791,30 @@ async def _merge_or_create_inner(
     return bucket_id, False, embed_warn
 
 
+def with_auto_tags(auto, given: list) -> list:
+    """自动打的标签在前、自己给的在后；放不下时让的是自动打的。"""
+    auto = [t for t in (auto if isinstance(auto, list) else []) if t not in given]
+    return list(dict.fromkeys(auto[:max(0, _MAX_TAGS - len(set(given)))] + given))
+
+
+def _cited_ids(cited) -> list[str]:
+    if isinstance(cited, str):
+        cited = cited.split(",")
+    elif not isinstance(cited, (list, tuple)):
+        return []
+    return list(dict.fromkeys(c for c in (str(x).strip() for x in cited) if c))
+
+
+async def cite(cited, *, source: str, location: str = "") -> str:
+    """记引用，返回接在回执后面的话：全记上了是空串，没记上的一条条列出来。正文已经存好，不受影响。"""
+    recorded = await resolve_citations(cited, source=source, location=location)
+    missed = [c for c in _cited_ids(cited) if c not in recorded]
+    if not missed:
+        return ""
+    return "\n⚠️ " + _t(f"正文存好了，但这些引用没记上（多半是编号不对）: {', '.join(missed)}",
+                       f"Saved, but these citations were not recorded (likely a wrong id): {', '.join(missed)}")
+
+
 async def resolve_citations(cited, *, source: str, location: str = "") -> list[str]:
     """v3 Commit B：把 hold/trace/file_save/grow 的可选 ``cited`` 参数解析成
     一组 record_citation() 调用。设计定稿把"该记忆实质改变了本次输出"这个
@@ -800,17 +831,8 @@ async def resolve_citations(cited, *, source: str, location: str = "") -> list[s
 
     Returns: 实际记成功的 target bucket_id 列表（调用方可选用于响应文案）。
     """
-    if not cited:
-        return []
-    if isinstance(cited, str):
-        ids = [c.strip() for c in cited.split(",") if c.strip()]
-    elif isinstance(cited, (list, tuple)):
-        ids = [str(c).strip() for c in cited if str(c).strip()]
-    else:
-        return []
-
     recorded: list[str] = []
-    for bucket_id in dict.fromkeys(ids):
+    for bucket_id in _cited_ids(cited):
         try:
             result = await rt.bucket_mgr.record_citation(bucket_id, source=source, location=location)
             if result.get("ok"):

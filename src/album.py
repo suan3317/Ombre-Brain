@@ -50,6 +50,8 @@ NOTE_MAX = 4000
 TAG_MAX_ITEMS = 20
 TAG_MAX_LEN = 40
 LINKED_MAX_ITEMS = 20
+LINKED_MAX_LEN = 64
+TAKEN_AT_MAX = 32
 THUMB_SIDE = 256                              # album_list with_thumbs / dashboard 网格
 VIEW_SIDE = 1024                              # album_view 给模型看的长边
 VIEW_QUALITY = 80
@@ -135,17 +137,21 @@ def _exif_taken_at(img) -> str:
 
 # ---------------------------------------------------------------- 文本清洗
 
-def _clean_line(value, limit: int) -> str:
-    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
-    return text[:limit]
+def _fit(text: str, label: str, limit: int, problems: list[str]) -> str:
+    if len(text) > limit:
+        problems.append(f"{label}太长（{len(text)} 字，上限 {limit}，超了 {len(text) - limit}）")
+    return text
 
 
-def _clean_text(value, limit: int) -> str:
-    text = str(value or "").replace("\r\n", "\n").strip()
-    return text[:limit]
+def _clean_line(value) -> str:
+    return str(value or "").replace("\r", " ").replace("\n", " ").strip()
 
 
-def _split_list(value, *, max_items: int, max_len: int) -> list[str]:
+def _clean_text(value) -> str:
+    return str(value or "").replace("\r\n", "\n").strip()
+
+
+def _split_list(value) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
@@ -154,13 +160,32 @@ def _split_list(value, *, max_items: int, max_len: int) -> list[str]:
         parts = [str(p) for p in value]
     else:
         parts = [str(value)]
-    out: list[str] = []
-    for p in parts:
-        p = p.strip()[:max_len]
-        if p and p not in out:
-            out.append(p)
-        if len(out) >= max_items:
-            break
+    return list(dict.fromkeys(p for p in (part.strip() for part in parts) if p))
+
+
+def _clean_fields(fields: dict) -> dict:
+    """整理传进来的字段。有一样存不全就整次报错，一样都不写。"""
+    problems: list[str] = []
+    out: dict = {}
+    if "title" in fields:
+        out["title"] = _fit(_clean_line(fields["title"]), "标题", TITLE_MAX, problems)
+    if "note" in fields:
+        out["note"] = _fit(_clean_text(fields["note"]), "说明", NOTE_MAX, problems)
+    if "taken_at" in fields:
+        out["taken_at"] = _fit(_clean_line(fields["taken_at"]), "拍摄时间", TAKEN_AT_MAX, problems)
+    for key, label, max_items, max_len in (
+        ("tags", "标签", TAG_MAX_ITEMS, TAG_MAX_LEN),
+        ("linked_buckets", "关联桶", LINKED_MAX_ITEMS, LINKED_MAX_LEN),
+    ):
+        if key not in fields:
+            continue
+        out[key] = _split_list(fields[key])
+        if len(out[key]) > max_items:
+            problems.append(f"{label}太多（{len(out[key])} 个，上限 {max_items}，超了 {len(out[key]) - max_items}）")
+        for item in out[key]:
+            _fit(item, f"{label}“{item[:20]}…”", max_len, problems)
+    if problems:
+        raise AlbumError("OB-AL07", "；".join(problems) + "。这次一样都没写。")
     return out
 
 
@@ -292,24 +317,23 @@ def add_entry(
 
     返回 entry；若同一张图已经在册，返回已有条目并带 duplicate=True（不重复落盘）。
     """
-    title = _clean_line(title, TITLE_MAX)
-    note = _clean_text(note, NOTE_MAX)
-    tags = _split_list(tags, max_items=TAG_MAX_ITEMS, max_len=TAG_MAX_LEN)
-    linked = _split_list(linked_buckets, max_items=LINKED_MAX_ITEMS, max_len=64)
+    given = _clean_fields({
+        "title": title, "note": note, "tags": tags, "linked_buckets": linked_buckets, "taken_at": taken_at,
+    })
     added_by = normalize_added_by(added_by)
-    if data is None and not title and not note:
+    if data is None and not given["title"] and not given["note"]:
         raise AlbumError("OB-AL01", "没有图也没有字，没什么可存的")
 
     entry: dict = {
         "id": secrets.token_hex(6),
         "file": "",
-        "title": title,
-        "note": note,
-        "tags": tags,
-        "linked_buckets": linked,
+        "title": given["title"],
+        "note": given["note"],
+        "tags": given["tags"],
+        "linked_buckets": given["linked_buckets"],
         "added_by": added_by,
         "added_at": _now_iso(),
-        "taken_at": _clean_line(taken_at, 32),
+        "taken_at": given["taken_at"],
         "sha256": "",
         "bytes": 0,
         "width": 0,
@@ -423,16 +447,7 @@ def update_entry(buckets_dir: str, entry_id: str, **fields) -> dict:
             break
     if target is None:
         raise AlbumError("OB-AL04", f"相册里没有 {entry_id}")
-    if "title" in fields:
-        target["title"] = _clean_line(fields["title"], TITLE_MAX)
-    if "note" in fields:
-        target["note"] = _clean_text(fields["note"], NOTE_MAX)
-    if "tags" in fields:
-        target["tags"] = _split_list(fields["tags"], max_items=TAG_MAX_ITEMS, max_len=TAG_MAX_LEN)
-    if "linked_buckets" in fields:
-        target["linked_buckets"] = _split_list(fields["linked_buckets"], max_items=LINKED_MAX_ITEMS, max_len=64)
-    if "taken_at" in fields:
-        target["taken_at"] = _clean_line(fields["taken_at"], 32)
+    target.update(_clean_fields(fields))
     target["updated_at"] = _now_iso()
     _rewrite_index(buckets_dir, entries)
     return target

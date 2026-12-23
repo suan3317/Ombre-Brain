@@ -184,6 +184,7 @@ _MEDIA_NOTE_MAX = 500
 _LIFECYCLE_FIELDS = {
     "plan": ("status", "change_log", "related_bucket"),
     "letter": ("author", "user_name", "title", "letter_date"),
+    "i": ("dont_surface",),
 }
 # 强信号只有这三种（见 record_strong_signal）
 _STRONG_SIGNAL_KINDS = ("hold_append", "meaning_append", "citation_credit")
@@ -1055,7 +1056,7 @@ class BucketManager:
         - bucket_id_override: 调用方提供的可读 id（如 feel 的
           ``feel_202605011423_V085``）。如果与已有桶冲突，自动追加秒级后缀。
           为空 → 走默认 ``generate_bucket_id()``（12 位 hex）。
-        - lifecycle: plan / letter 自己的那几格（_LIFECYCLE_FIELDS），和正文同一次落盘。
+        - lifecycle: plan / letter / i 自己的那几格（_LIFECYCLE_FIELDS），和正文同一次落盘。
           从前是先建桶再补，补的那步失败了回执照样说写了。
         """
         # ``allow_embedding_fallback`` is retained for API compatibility.

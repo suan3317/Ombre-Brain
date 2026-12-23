@@ -176,9 +176,10 @@ async def test_plan_and_letter_land_in_one_write(house, monkeypatch):
     async def update(*_a, **_k):
         raise AssertionError("不该再补一次")
     monkeypatch.setattr(mgr, "update", update)
-    out = await plan_create("周末去看灯", status="active", related_bucket="abc123")
+    related = await mgr.create(content="看灯的事")
+    out = await plan_create("周末去看灯", status="active", related_bucket=related)
     meta = (await mgr.get(out.split("→")[1].split(" ")[0]))["metadata"]
-    assert (meta["status"], meta["related_bucket"], len(meta["change_log"])) == ("active", "abc123", 1)
+    assert (meta["status"], meta["related_bucket"], len(meta["change_log"])) == ("active", related, 1)
     await letter_write(author="Silvia", content="信的正文", title="冬天", date="2026-12-23")
     [letter] = [b for b in await mgr.list_all() if b["metadata"]["type"] == "letter"]
     assert letter["metadata"]["title"] == "冬天" and letter["metadata"]["letter_date"] == "2026-12-23"

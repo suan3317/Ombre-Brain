@@ -28,12 +28,13 @@ breath 中。
 ========================================
 """
 
-import math
+import re
 from typing import Optional
 
 from .. import _runtime as rt
+from .._fits import Fits, check_fits
 from .._common import check_content_size, check_metadata_size, check_query_size
-from utils import strip_wikilinks, get_ai_name, t as _t
+from utils import parse_iso_datetime, strip_wikilinks, get_ai_name, t as _t
 from .lock import (  # noqa: F401  (re-export for tests / web)
     PERMANENT_UNLOCK_DATE,
     author_side,
@@ -71,14 +72,7 @@ async def plan_create(
         weight = 0.5
     if why_remembered is None:
         why_remembered = ""
-    try:
-        parsed_weight = float(weight)
-    except (TypeError, ValueError, OverflowError):
-        parsed_weight = 0.5
-    if not math.isfinite(parsed_weight):
-        parsed_weight = 0.5
-    weight = max(0.0, min(1.0, parsed_weight))
-    why_remembered = str(why_remembered).strip()[:500]
+    why_remembered = str(why_remembered).strip()
     await rt.decay_engine.ensure_started()
     if not content or not content.strip():
         return _t("内容为空，无法登记计划。", "Content is empty, nothing to register as a plan.")
@@ -92,9 +86,17 @@ async def plan_create(
     )
     if metadata_err:
         return metadata_err
-    status = status.strip().lower()
+    fits = check_fits({"why_remembered": why_remembered}, {})
+    weight = fits.number("weight", weight, float, 0, 1, unset=None)
+    status = status.strip().lower() or "active"
     if status not in ("active", "resolved", "abandoned"):
-        status = "active"
+        fits.add(f"status={status!r} 不对（要是 active/resolved/abandoned）",
+                 f"status={status!r} is invalid (must be active/resolved/abandoned)")
+    related_bucket = related_bucket.strip()
+    if related_bucket and not await rt.bucket_mgr.get(related_bucket):
+        fits.add(f"related_bucket 找不到这条记忆: {related_bucket}", f"related_bucket not found: {related_bucket}")
+    if fits.problems:
+        return fits.refusal()
 
     norm = content.strip()
     try:
@@ -116,8 +118,8 @@ async def plan_create(
     from .._common import append_plan_change_log
     # 状态、关联桶和正文同一次落盘；写不进去就整次报错，不会出现"回执说有、桶里没有"。
     lifecycle = {"status": status, "change_log": append_plan_change_log([], "created", to=status)}
-    if related_bucket.strip():
-        lifecycle["related_bucket"] = related_bucket.strip()
+    if related_bucket:
+        lifecycle["related_bucket"] = related_bucket
     bucket_id = await rt.bucket_mgr.create(
         content=content.strip(),
         tags=["__plan__"],
@@ -177,6 +179,21 @@ async def letter_write(
     if metadata_err:
         return metadata_err
 
+    fits = Fits()
+    for label, value in (("author", author), ("user_name", user_name), ("title", title), ("ai_name", ai_name)):
+        fits.text(label, value, 120)
+    if date.strip():
+        # 信按日期的文字排先后：写"去年冬天"会永远排成最新的一封。
+        try:
+            if not re.match(r"\d{4}-\d{2}-\d{2}", date.strip()):
+                raise ValueError(date)
+            parse_iso_datetime(date.strip())
+        except (ValueError, TypeError):
+            fits.add(f"date={date!r} 不对（要写成 2026-12-23 这样的真日期，别的说法写进正文）",
+                     f"date={date!r} is invalid (use a real date like 2026-12-23; put other wording in the letter)")
+    if fits.problems:
+        return fits.refusal()
+
     # 署名归一化：
     #   - "user" → 用户侧，存 "user"（用户名另存 user_name，逻辑不变）
     #   - "ai" / 等于 ai_name / 旧值 "claude"（历史兼容）→ 统一存 ai_name 的值
@@ -203,7 +220,7 @@ async def letter_write(
     if user_name.strip():
         extra_meta["user_name"] = user_name.strip()
     if title.strip():
-        extra_meta["title"] = title.strip()[:120]
+        extra_meta["title"] = title.strip()
     if date.strip():
         extra_meta["letter_date"] = date.strip()
 

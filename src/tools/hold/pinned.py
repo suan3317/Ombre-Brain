@@ -22,11 +22,9 @@ permanent 目录，不衰减、不会被合并掉。
 ========================================
 """
 
-import asyncio
-
 from .. import _runtime as rt
 from utils import t as _t
-from .._common import check_pinned_quota, resolve_citations
+from .._common import check_pinned_quota, cite, with_auto_tags
 
 
 def _default_domain() -> list[str]:
@@ -62,8 +60,7 @@ async def store_pinned(
     _a = analysis.get("arousal", 0.3)
     final_valence = valence if 0 <= valence <= 1 else (float(_v) if _v is not None else 0.5)
     final_arousal = arousal if 0 <= arousal <= 1 else (float(_a) if _a is not None else 0.3)
-    _raw_tags = analysis.get("tags") or []
-    all_tags = list(dict.fromkeys((_raw_tags if isinstance(_raw_tags, list) else []) + extra_tags))
+    all_tags = with_auto_tags(analysis.get("tags"), extra_tags)
     suggested_name = analysis.get("suggested_name", "")
 
     err = await check_pinned_quota()
@@ -86,6 +83,5 @@ async def store_pinned(
         meaning=meaning,
         media=media,
     )
-    if cited:
-        asyncio.create_task(resolve_citations(cited, source=bucket_id, location="hold_pinned"))
-    return f"📌{_t('钉选', 'pinned')}→{bucket_id} {','.join(str(d) for d in domain if d is not None)}"
+    note = await cite(cited, source=bucket_id, location="hold_pinned")
+    return f"📌{_t('钉选', 'pinned')}→{bucket_id} {','.join(str(d) for d in domain if d is not None)}{note}"

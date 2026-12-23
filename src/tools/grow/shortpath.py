@@ -24,7 +24,7 @@ import asyncio
 import uuid
 
 from .. import _runtime as rt
-from .._common import merge_or_create, check_duplicate_for, resolve_citations
+from .._common import merge_or_create, check_duplicate_for, cite
 from .._plan_hints import plan_hints
 from utils import t as _t
 
@@ -64,8 +64,6 @@ async def grow_shortpath(content: str, cited: str = "") -> str:
     action = _t("合并", "merged") if is_merged else _t("新建", "created")
     if not is_merged:
         asyncio.create_task(check_duplicate_for(result_name, content.strip()))
-    if cited:
-        asyncio.create_task(resolve_citations(cited, source=result_name, location="grow_shortpath"))
     result = (
         _t("短内容已按 hold 路径保存为单条记忆，没有拆分。\n", "Short content saved as a single memory via the hold path, not split.\n")
         + f"{action} → {result_name} | "
@@ -74,4 +72,5 @@ async def grow_shortpath(content: str, cited: str = "") -> str:
     )
     if embed_warn:
         result += f"\n⚠️ {embed_warn}"
+    result += await cite(cited, source=result_name, location="grow_shortpath")
     return result + await plan_hints(content)

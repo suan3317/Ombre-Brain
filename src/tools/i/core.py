@@ -26,6 +26,7 @@ from bucket_manager import format_staleness_warning
 from surface_pool import last_strong_or_created
 
 from .. import _runtime as rt
+from .._fits import refusal
 from .._common import check_content_size, check_metadata_size
 from utils import t as _t
 
@@ -57,6 +58,9 @@ async def i_core(
 
     await rt.decay_engine.ensure_started()
 
+    if read and content.strip():
+        return refusal(_t("read=True 是读取，不会写入。要记这条就别传 read。",
+                          "read=True only reads. To record this, call again without read."))
     if read or not content.strip():
         return await _read_i(limit)
     if aspect and aspect not in _VALID_ASPECTS:
@@ -86,14 +90,10 @@ async def _write_i(content: str, aspect: str) -> str:
             why_remembered="",
             weight=0.8,
             source_tool="I",
+            lifecycle={"dont_surface": True},
         )
     except Exception as e:
         return _t(f"写入失败: {e}", f"Write failed: {e}")
-
-    try:
-        await rt.bucket_mgr.update(bucket_id, dont_surface=True)
-    except Exception:
-        pass
 
     aspect_label = f"[{aspect}] " if aspect else ""
     return f"🪞I {aspect_label}→{bucket_id}"

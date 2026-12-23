@@ -125,7 +125,6 @@ async def test_en_store_pinned_prefix_has_no_chinese_characters(monkeypatch):
     monkeypatch.setattr(hold_pinned.rt, "logger", _Logger(), raising=False)
     monkeypatch.setattr(hold_pinned.rt, "bucket_mgr", FakeBucketMgr(), raising=False)
     monkeypatch.setattr(hold_pinned, "check_pinned_quota", no_quota_error)
-    monkeypatch.setattr(hold_pinned.asyncio, "create_task", close_task)
 
     out = await hold_pinned.store_pinned(
         content="a plain english memory", extra_tags=[], valence=-1, arousal=-1, why_remembered="",

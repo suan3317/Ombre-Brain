@@ -30,7 +30,7 @@ import asyncio
 
 from .. import _runtime as rt
 from utils import t as _t
-from .._common import merge_or_create, check_duplicate_for, resolve_citations
+from .._common import merge_or_create, check_duplicate_for, cite, with_auto_tags
 from .._plan_hints import plan_hints
 
 
@@ -77,8 +77,7 @@ async def store_core(
     _a = analysis.get("arousal", 0.3)
     final_valence = valence if 0 <= valence <= 1 else (float(_v) if _v is not None else 0.5)
     final_arousal = arousal if 0 <= arousal <= 1 else (float(_a) if _a is not None else 0.3)
-    _raw_tags = analysis.get("tags") or []
-    all_tags = list(dict.fromkeys((_raw_tags if isinstance(_raw_tags, list) else []) + extra_tags))
+    all_tags = with_auto_tags(analysis.get("tags"), extra_tags)
     suggested_name = analysis.get("suggested_name", "")
 
     result_name, is_merged, embed_warn = await merge_or_create(
@@ -107,8 +106,6 @@ async def store_core(
         # merge_or_create(raw_merge=True, source_tool="hold") 调用，这个分支
         # 只会在 hold 走到这里时触发）。
         asyncio.create_task(rt.bucket_mgr.record_strong_signal(result_name, kind="hold_append"))
-    if cited:
-        asyncio.create_task(resolve_citations(cited, source=result_name, location="hold"))
     result = f"{action}{result_name} {','.join(str(d) for d in domain if d is not None)}"
     if embed_warn:
         result += f"\n⚠️ {embed_warn}"
@@ -118,4 +115,5 @@ async def store_core(
             "Tagging API temporarily unavailable: content saved verbatim, no compression applied; "
             "metadata falls back to local neutral defaults.",
         )
+    result += await cite(cited, source=result_name, location="hold")
     return result + await plan_hints(content)
