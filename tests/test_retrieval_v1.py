@@ -114,7 +114,7 @@ def test_old_threshold_in_the_live_config_is_not_read(test_config):
     from bucket_manager import BucketManager
 
     test_config["matching"] = {"fuzzy_threshold": 50}
-    assert BucketManager(test_config).pass_score == 45
+    assert BucketManager(test_config).pass_score == 42
 
 
 # ---------- 没用上的次数：先后不乱 ----------
@@ -178,7 +178,7 @@ async def test_exact_id_and_literal_hits_ignore_the_pass_score(bucket_mgr):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("score", [0, 45, 80, 100])
+@pytest.mark.parametrize("score", [0, 42, 80, 100])
 async def test_time_never_decides_who_gets_in_at_any_pass_score(bucket_mgr, score):
     bucket_mgr.external_change_poll_seconds = 0
     bucket_mgr.pass_score = score
@@ -250,3 +250,51 @@ async def test_pass_score_setting_takes_effect_at_once_and_zero_stays_zero(bucke
     for bad in (None, "", "abc", "nan"):
         assert (await save(bad))[1] == 0
     assert (await save(140))[1] == 100
+
+
+# ---------- 重要度只管先后 ----------
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score", [0, 30, 42, 60, 100])
+async def test_importance_never_decides_who_gets_in(bucket_mgr, score):
+    bucket_mgr.external_change_poll_seconds = 0
+    bucket_mgr.pass_score = score
+    ids = await _three(bucket_mgr)
+    seen = []
+    for importance in (1, 10):
+        for i in ids:
+            _write(bucket_mgr, i, importance=importance)
+        seen.append(dict(await _ranked(bucket_mgr)))
+    assert set(seen[0]) == set(seen[1])
+    assert all(seen[1][i] > seen[0][i] for i in seen[0])  # 但还是影响先后
+
+
+@pytest.mark.asyncio
+async def test_low_band_best_match_is_not_pushed_out_by_the_ten_limit(bucket_mgr, monkeypatch):
+    """分数第一的低档条目要端回来；端回来的次序仍是高档在前。"""
+    import re
+
+    from tools.breath import search as breath_search
+    from tests.test_v3_signal_commit_b import install_runtime
+
+    install_runtime(bucket_mgr)
+    found = [
+        {"id": f"b{n:02d}", "score": 90 - n, "content": f"正文{n}",
+         "metadata": {"id": f"b{n:02d}", "name": f"n{n}", "type": "dynamic", "importance": 3 if n == 0 else 9}}
+        for n in range(15)
+    ]
+
+    async def fake_search(*_args, **_kwargs):
+        return [dict(b) for b in found]
+
+    async def no_vectors(*_args, **_kwargs):
+        return {}, ""
+
+    async def no_touch(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(bucket_mgr, "search", fake_search)
+    monkeypatch.setattr(bucket_mgr, "touch_many", no_touch)
+    monkeypatch.setattr(breath_search, "_semantic_scores", no_vectors)
+    out = await breath_search.surface_search("常见词", 10, 20000, "", -1, -1, [])
+    order = re.findall(r"bucket_id:(b\d\d)", out)
+    assert order == [f"b{n:02d}" for n in range(1, 10)] + ["b00"]

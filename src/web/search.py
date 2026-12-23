@@ -331,9 +331,9 @@ def register(mcp) -> None:
                         + imp * w["importance"]
                     )
                     normalized = (raw_total / w_sum) * 100 if w_sum > 0 else 0
-                    # 过线不看时间，和 BucketManager.search() 一致
-                    pass_sum = w_sum - w["time"]
-                    pass_score = (raw_total - time_s * w["time"]) / pass_sum * 100 if pass_sum > 0 else 0
+                    # 过线不看时间和重要度，和 BucketManager.search() 一致
+                    pass_sum = w["topic"] + w["emotion"]
+                    pass_score = (topic * w["topic"] + emotion * w["emotion"]) / pass_sum * 100 if pass_sum > 0 else 0
                     resolved = meta.get("resolved", False)
                     if resolved:
                         normalized *= 0.3

@@ -207,8 +207,9 @@ async def surface_search(
     # 永远排在中/低 band 之前，band 内部保留 bucket_mgr.search() 自身的
     # 相关度排序（稳定排序，不重新计算 within-band 分数；band 之间不比较
     # 相关度强弱，只比较 band 高低）。
-    matches = _enforce_band_order(matches)
-    matches = matches[:max_results]
+    # 先按分数取够条数，再排档：谁能端回由对不对题决定，档只管端回来的次序。
+    # 反过来的话，词一常见，低档的分数第一也会被整个挤掉。
+    matches = _enforce_band_order(matches[:max_results])
 
     results = []
     token_used = 0

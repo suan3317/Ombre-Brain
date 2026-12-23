@@ -210,7 +210,7 @@ _RIPPLE_BOOST = 0.3        # 唤醒时 activation_count 增量
 
 # --- search 评分 ---
 _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，不窄化候选集）
-_DEFAULT_PASS_SCORE = 45       # 搜得到的最低分（0~100，不含时间分）
+_DEFAULT_PASS_SCORE = 42       # 搜得到的最低分（0~100，不含时间和重要度）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _LITERAL_MATCH_BONUS = 25.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
@@ -361,7 +361,7 @@ class BucketManager:
         self.feel_dir = os.path.join(self.base_dir, "feel")
         self.plan_dir = os.path.join(self.base_dir, "plans")
         self.letter_dir = os.path.join(self.base_dir, "letters")
-        # 过线分：文字 + 语义 + 关键词 + 重要度，不含时间（见 search() 里的说明）。
+        # 过线分：文字 + 语义 + 关键词 + 情绪，不含时间和重要度（见 search() 里的说明）。
         # 老配置里的 matching.fuzzy_threshold 是含时间和触碰分的旧线，量纲不同，不再读。
         self.pass_score = config.get("matching", {}).get("pass_score", _DEFAULT_PASS_SCORE)
         self.max_results = config.get("matching", {}).get("max_results", 5)
@@ -2067,9 +2067,8 @@ class BucketManager:
                 total = (
                     topic_score * self.w_topic
                     + emotion_score * self.w_emotion
-                    + importance_score * self.w_importance
                 )
-                weight_sum = self.w_topic + self.w_emotion + self.w_importance
+                weight_sum = self.w_topic + self.w_emotion
                 # Dim 5: semantic similarity — only when embedding is available (iter 2.1)
                 # 仅 embedding 可用时加入语义相似度维度；不可用时不影响 weight_sum 平衡
                 semantic_score = vector_scores.get(bucket["id"])
@@ -2080,11 +2079,11 @@ class BucketManager:
                 if bm25_scores:
                     total += bm25_scores.get(bucket["id"], 0.0) * self.w_bm25
                     weight_sum += self.w_bm25
-                # 过不过线不看时间：她每来一天老记忆的时间分就低一点，掺进来的话，
-                # 线定多少都会慢慢搜不到。时间只管搜到的谁在前。
+                # 过不过线只看对不对题。时间掺进来，她每来一天老记忆就低一点，线定多少
+                # 都会慢慢搜不到；重要度掺进来，不重要的更难搜到。这两样只管搜到的谁在前。
                 pass_score = (total / weight_sum) * 100 if weight_sum > 0 else 0
-                total += time_score * self.w_time
-                weight_sum += self.w_time
+                total += time_score * self.w_time + importance_score * self.w_importance
+                weight_sum += self.w_time + self.w_importance
                 # Normalize to 0~100 for readability
                 normalized = (total / weight_sum) * 100 if weight_sum > 0 else 0
 

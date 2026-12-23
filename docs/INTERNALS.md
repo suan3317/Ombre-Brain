@@ -1278,8 +1278,9 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 **阈值与降权**：
 
-- 过线分 = 去掉 time 那一项再归一化，`≥ matching.pass_score(45)` 才进入候选；字面命中、语义 ≥ 0.65 直接放行。时间只管先后，所以记忆变老不会搜不到
-- **长期不变量：时间只影响检索的先后，不参与检索准入。** 过线分是可调的（设置页「过线分」，当场生效），这条边界不随它变。完整 id、字面命中两条路不受过线分影响：调到 100 照样拿得到（`tests/test_retrieval_v1.py` 钉住）
+- 过线分 = 去掉 time 和 importance 两项再归一化，`≥ matching.pass_score(42)` 才进入候选；字面命中、语义 ≥ 0.65 直接放行。时间和重要度只管先后，所以记忆变老、不重要都不会搜不到
+- `breath_search` 先按分数取够条数（默认 10），再在这些条里按档排（高档在前，档内按分数）
+- **长期不变量：时间和重要度只影响检索的先后，不参与检索准入。** 过线分是可调的（设置页「过线分」，当场生效），这条边界不随它变。完整 id、字面命中两条路不受过线分影响：调到 100 照样拿得到（`tests/test_retrieval_v1.py` 钉住）
 - `resolved=True` 桶通过阈值后，排序分 `× 0.3`（不影响是否被检出，只影响排名）
 
 **多层流程**：
@@ -1334,7 +1335,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `embedding.api_key` | （继承 dehydration） | 可独立配置 |
 | `decay.lambda` | `0.05` | 每过一个来过的日子的衰减速率 λ |
 | `decay.check_interval_hours` | `24` | 补向量的循环间隔 |
-| `matching.pass_score` | `45` | 搜得到的最低分，不含时间分；旧的 `fuzzy_threshold` 不再读 |
+| `matching.pass_score` | `42` | 搜得到的最低分，不含时间和重要度；旧的 `fuzzy_threshold` 不再读 |
 | `matching.max_results` | `5` | search() 默认上限（被 breath 覆盖为 20） |
 | `scoring_weights.topic_relevance` | `4.0` | topic 权重 |
 | `scoring_weights.emotion_resonance` | `2.0` | emotion 权重 |

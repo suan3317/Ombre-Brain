@@ -2857,7 +2857,7 @@
         <div class="config-row"><label>合并阈值</label><input type="number" id="cfg-merge" min="0" max="100" /></div>
         <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">0-100，越高越难合并相似桶</div>
         <div class="config-row"><label>过线分</label><input type="number" id="cfg-pass-score" min="0" max="100" step="0.5" /></div>
-        <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">0-100，默认 45。搜索时够这个分才搜得到：越低端回越多、越杂。时间不算在内；原字对得上的和直接搜编号的不受它限制。保存后马上生效</div>
+        <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">0-100，默认 42。搜索时够这个分才搜得到：越低端回越多、越杂。时间和重要度不算在内；原字对得上的和直接搜编号的不受它限制。保存后马上生效</div>
         <div class="config-row"><label>breath 默认桶数</label><input type="number" id="cfg-sf-breath-results" min="1" max="50" /></div>
         <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">1-50。AI 调用 breath() 不指定 max_results 时使用此默认值</div>
         <div class="config-row"><label>breath 默认 token</label><input type="number" id="cfg-sf-breath-tokens" min="500" max="20000" step="500" /></div>
@@ -6192,7 +6192,7 @@ async function runBreathDebug() {
       '<strong>权重配置</strong>&nbsp;' +
       'topic=<code>' + Number(w.topic) + '</code> emotion=<code>' + Number(w.emotion) + '</code> ' +
       'time=<code>' + Number(w.time) + '</code> importance=<code>' + Number(w.importance) + '</code>' +
-      ' &nbsp;|&nbsp; 过线分（不含时间）=<code>' + Number(data.threshold) + '</code>' +
+      ' &nbsp;|&nbsp; 过线分（不含时间和重要度）=<code>' + Number(data.threshold) + '</code>' +
       ' &nbsp;|&nbsp; 候选=<code>' + Number(data.total_candidates) + '</code> 桶' +
       ' → 通过=<code>' + Number(data.passed_count) + '</code> 桶' +
       (query ? '' : ' &nbsp;|&nbsp; <em>未输入 query，topic 分数全为 0</em>');
