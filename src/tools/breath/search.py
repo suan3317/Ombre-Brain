@@ -33,28 +33,11 @@ from .. import _runtime as rt
 from surface_pool import superseded_tag
 from utils import t as _t
 from ._verbatim import render_stored_bucket, stored_data_notice
-from decay_engine import band_of
 
 _SURFACE_POLICY = SurfacePolicyVM.default()
 
 _VECTOR_QUERY_TOPK = 50
 
-# v3 Commit C：band 优先级，仅用于"检索排序相邻 band 不可越界"这条定稿
-# 不变量——跟 decay_engine.py 的 band_floor() 是同一个高低顺序，但检索这里
-# 不需要 band_floor() 的绝对分数区间（不重新计算 within-band 分数，只用
-# 稳定排序保序），所以就地定义一个轻量的整数优先级，不依赖 DecayEngine 实例。
-_BAND_PRIORITY = {"high": 2, "mid": 1, "low": 0}
-
-
-def _enforce_band_order(matches: list) -> list:
-    """检索排序相邻 band 不可越界：高 band 结果永远排在中/低 band 之前，
-    band 内部保留 bucket_mgr.search() 自身给出的相关度顺序（稳定排序）。
-    """
-    return sorted(
-        matches,
-        key=lambda b: _BAND_PRIORITY.get(band_of((b.get("metadata") or {}).get("importance")), 0),
-        reverse=True,
-    )
 
 def _semantic_disabled_note() -> str:
     # 工单 D-4 三期：不能写成模块级常量——那样 _t() 只在模块 import 时算一次，

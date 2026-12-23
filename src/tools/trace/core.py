@@ -229,34 +229,65 @@ async def trace_core(
             "trace(bucket_id, importance=...) separately.",
         )
 
-    # --- v3 Commit D：supersede（旧桶正文不改，处置人工，独立操作不跟其它
-    # 字段混在同一批 updates 里——mark_superseded() 自己校验类型+触发
-    # derived_freshness sidecar 传播）---
-    if superseded_by:
-        if not supersede_type:
-            return _t(
-                "标记 superseded_by 必须同时传 supersede_type"
-                "（contradiction/state_transition/plan_completed/plan_abandoned 之一）。",
-                "Marking superseded_by requires supersede_type too (one of "
-                "contradiction/state_transition/plan_completed/plan_abandoned).",
-            )
-        result = await rt.bucket_mgr.mark_superseded(
-            bucket_id, superseded_by=superseded_by,
-            supersede_type=supersede_type, effective_at=supersede_effective_at,
-        )
-        if not result.get("ok"):
-            return _t(
-                f"标记 superseded_by 失败: {result.get('error', 'unknown_error')}",
-                f"Marking superseded_by failed: {result.get('error', 'unknown_error')}",
-            )
-        return _t(
-            f"已标记记忆桶 {bucket_id} 被 {superseded_by} 取代（{supersede_type}）："
-            f"正文未改，同步标记了 {result.get('marked_stale_count', 0)} 处引用为待核实。",
-            f"Marked bucket {bucket_id} as superseded by {superseded_by} ({supersede_type}): "
-            f"body unchanged, flagged {result.get('marked_stale_count', 0)} references as "
-            "needing review.",
-        )
+    fields = dict(
+        name=name, domain=domain, valence=valence, arousal=arousal, importance=importance,
+        tags=tags, resolved=resolved, pinned=pinned, digested=digested, content=content,
+        status=status, weight=weight, dont_surface=dont_surface, why_remembered=why_remembered,
+        meaning_append=meaning_append, meaning_replace=meaning_replace,
+        media_append=media_append, media_replace=media_replace,
+        seed=seed, cited=cited, event_at=event_at,
+    )
+    if not superseded_by:
+        return await _apply_fields(bucket_id, bucket, **fields)
 
+    # --- v3 Commit D：supersede 走自己的入口（校验类型 + 触发 derived_freshness
+    # 传播）。同时传了别的字段，那些照写；哪样没写成，回执里各说各的。---
+    note = await _mark_superseded(bucket_id, superseded_by, supersede_type, supersede_effective_at)
+    if all(v is None or v == "" or v == -1 or (k == "media_append" and not v) for k, v in fields.items()):
+        return note
+    try:
+        rest = await _apply_fields(bucket_id, bucket, **fields)
+    except Exception as e:
+        rt.logger.warning(f"trace 取代之外的字段没写成: {bucket_id}: {e}")
+        rest = str(e)
+    if not rest.startswith((_t("已修改", "Updated"), _t("已记引用", "Citations recorded"))):
+        rest = _t(f"同时传的其他内容没写成: {rest}", f"The other fields were not written: {rest}")
+    return f"{note}\n{rest}"
+
+
+async def _mark_superseded(bucket_id: str, superseded_by: str, supersede_type: str, effective_at: str) -> str:
+    """标记取代，返回回执（成败都说清楚）。"""
+    if not supersede_type:
+        return _t(
+            "标记 superseded_by 必须同时传 supersede_type"
+            "（contradiction/state_transition/plan_completed/plan_abandoned 之一）。",
+            "Marking superseded_by requires supersede_type too (one of "
+            "contradiction/state_transition/plan_completed/plan_abandoned).",
+        )
+    result = await rt.bucket_mgr.mark_superseded(
+        bucket_id, superseded_by=superseded_by,
+        supersede_type=supersede_type, effective_at=effective_at,
+    )
+    if not result.get("ok"):
+        return _t(
+            f"标记 superseded_by 失败: {result.get('error', 'unknown_error')}",
+            f"Marking superseded_by failed: {result.get('error', 'unknown_error')}",
+        )
+    return _t(
+        f"已标记记忆桶 {bucket_id} 被 {superseded_by} 取代（{supersede_type}）："
+        f"同步标记了 {result.get('marked_stale_count', 0)} 处引用为待核实。",
+        f"Marked bucket {bucket_id} as superseded by {superseded_by} ({supersede_type}): "
+        f"flagged {result.get('marked_stale_count', 0)} references as "
+        "needing review.",
+    )
+
+
+async def _apply_fields(
+    bucket_id: str, bucket: dict, *, name, domain, valence, arousal, importance, tags, resolved,
+    pinned, digested, content, status, weight, dont_surface, why_remembered, meaning_append,
+    meaning_replace, media_append, media_replace, seed, cited, event_at,
+) -> str:
+    """写取代之外的字段，返回回执。"""
     updates: dict = {}
     if name:
         updates["name"] = name

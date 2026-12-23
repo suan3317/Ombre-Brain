@@ -582,3 +582,43 @@ class TestMigrateLegacyClaimIndex:
         stats = await scan(mgr, os.path.join(str(tmp_path), "files"))
 
         assert len(stats["candidates"]) == 1
+
+
+class TestSupersedeWithOtherFields:
+    """取代照做，同时传的别的也照写；没写成的回执里要说。"""
+
+    async def _pair(self, bucket_mgr):
+        install_runtime(bucket_mgr)
+        old = await bucket_mgr.create(content="旧结论", importance=5, domain=["测试"])
+        new = await bucket_mgr.create(content="新结论", importance=5, domain=["测试"])
+        return old, new
+
+    @pytest.mark.asyncio
+    async def test_everything_sent_along_is_written_and_reported(self, bucket_mgr):
+        old, new = await self._pair(bucket_mgr)
+        out = await trace_core(old, superseded_by=new, supersede_type="contradiction",
+                               content="旧结论，补一句", meaning_append="后来改了", tags="甲,乙")
+        b = await bucket_mgr.get(old)
+        assert b["metadata"]["superseded_by"] == new
+        assert "补一句" in b["content"] and b["metadata"]["tags"] == ["甲", "乙"]
+        assert "后来改了" in str(b["metadata"]["meaning"])
+        assert "取代" in out and "content=已替换" in out and "meaning=已追加一条" in out
+
+    @pytest.mark.asyncio
+    async def test_alone_says_nothing_about_other_fields(self, bucket_mgr):
+        old, new = await self._pair(bucket_mgr)
+        out = await trace_core(old, superseded_by=new, supersede_type="contradiction")
+        assert "取代" in out and "没写成" not in out and "\n" not in out
+
+    @pytest.mark.asyncio
+    async def test_each_failure_is_named(self, bucket_mgr):
+        old, new = await self._pair(bucket_mgr)
+        out = await trace_core(old, superseded_by="nope", supersede_type="contradiction", meaning_append="照写")
+        meta = (await bucket_mgr.get(old))["metadata"]
+        assert "superseded_by 失败" in out and "meaning=已追加一条" in out
+        assert not meta.get("superseded_by") and "照写" in str(meta["meaning"])
+        out = await trace_core(old, superseded_by=new, supersede_type="contradiction",
+                               meaning_append="这句没写", event_at="不是时间")
+        meta = (await bucket_mgr.get(old))["metadata"]
+        assert meta["superseded_by"] == new and "同时传的其他内容没写成" in out
+        assert "这句没写" not in str(meta["meaning"])

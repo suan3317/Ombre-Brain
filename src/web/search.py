@@ -307,14 +307,20 @@ def register(mcp) -> None:
         try:
             all_buckets = await sh.bucket_mgr.list_all(include_archive=False)
             results = []
+            # 有查询时以真正的检索为准：谁过线、分数、次序都照 search() 的来，
+            # 下面四项只是拆开给人看。没过线的排在后面，分数是不含语义和关键词的估算。
+            real = {}
+            if query.strip():
+                hits = await sh.bucket_mgr.search(
+                    query, limit=len(all_buckets), query_valence=q_valence, query_arousal=q_arousal,
+                )
+                real = {b["id"]: (n, b["score"]) for n, b in enumerate(hits)}
             w = {
                 "topic": sh.bucket_mgr.w_topic,
                 "emotion": sh.bucket_mgr.w_emotion,
                 "time": sh.bucket_mgr.w_time,
                 "importance": sh.bucket_mgr.w_importance,
             }
-            w_sum = sum(w.values())
-
             for bucket in all_buckets:
                 meta = bucket.get("metadata", {})
                 bid = bucket["id"]
@@ -324,19 +330,15 @@ def register(mcp) -> None:
                     time_s = sh.bucket_mgr._calc_time_score(meta)
                     imp = max(1, min(10, int(meta.get("importance") or 5))) / 10.0
 
-                    raw_total = (
-                        topic * w["topic"]
-                        + emotion * w["emotion"]
-                        + time_s * w["time"]
-                        + imp * w["importance"]
-                    )
-                    normalized = (raw_total / w_sum) * 100 if w_sum > 0 else 0
-                    # 过线不看时间和重要度，和 BucketManager.search() 一致
+                    # 分数里没有时间和重要度，和 BucketManager.search() 一致
+                    raw_total = topic * w["topic"] + emotion * w["emotion"]
                     pass_sum = w["topic"] + w["emotion"]
-                    pass_score = (topic * w["topic"] + emotion * w["emotion"]) / pass_sum * 100 if pass_sum > 0 else 0
+                    normalized = raw_total / pass_sum * 100 if pass_sum > 0 else 0
                     resolved = meta.get("resolved", False)
                     if resolved:
                         normalized *= 0.3
+                    if bid in real:
+                        normalized = real[bid][1]
 
                     results.append({
                         "id": bid,
@@ -354,7 +356,7 @@ def register(mcp) -> None:
                         "weights": w,
                         "raw_total": round(raw_total, 4),
                         "normalized": round(normalized, 2),
-                        "passed_threshold": pass_score >= sh.bucket_mgr.pass_score,
+                        "passed_threshold": bid in real,
                     })
                 except Exception as _score_exc:
                     logger.error(
@@ -363,7 +365,7 @@ def register(mcp) -> None:
                     )
                     continue
 
-            results.sort(key=lambda x: x["normalized"], reverse=True)
+            results.sort(key=lambda x: (real.get(x["id"], (len(real), 0))[0], -x["normalized"]))
             passed = [r for r in results if r["passed_threshold"]]
             return JSONResponse({
                 "query": query,

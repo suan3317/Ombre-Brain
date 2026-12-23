@@ -2033,11 +2033,11 @@
     <span class="flow-arrow">→</span>
     <div class="flow-step" id="fs-candidates">② 候选池 Candidates<br><small id="fs-cand-n">— 桶</small></div>
     <span class="flow-arrow">→</span>
-    <div class="flow-step" id="fs-scoring">③ 四维评分 Scoring<br><small>topic×4 + emotion×2 + time×1.5 + imp×1</small></div>
+    <div class="flow-step" id="fs-scoring">③ 评分 Scoring<br><small>文字 + 情绪 + 语义 + 关键词</small></div>
     <span class="flow-arrow">→</span>
     <div class="flow-step" id="fs-threshold">④ 阈值过滤 Threshold<br><small id="fs-thresh-n">— 通过</small></div>
     <span class="flow-arrow">→</span>
-    <div class="flow-step" id="fs-sort">⑤ 降序排列 Sort<br><small>返回 top N</small></div>
+    <div class="flow-step" id="fs-sort">⑤ 排序 Sort<br><small>对题的在前；同分看重要度、再看新旧</small></div>
   </div>
 
   <div class="breath-controls">
@@ -6191,7 +6191,7 @@ async function runBreathDebug() {
     info.innerHTML =
       '<strong>权重配置</strong>&nbsp;' +
       'topic=<code>' + Number(w.topic) + '</code> emotion=<code>' + Number(w.emotion) + '</code> ' +
-      'time=<code>' + Number(w.time) + '</code> importance=<code>' + Number(w.importance) + '</code>' +
+      'time、importance 不算分，只在同分时定先后' +
       ' &nbsp;|&nbsp; 过线分（不含时间和重要度）=<code>' + Number(data.threshold) + '</code>' +
       ' &nbsp;|&nbsp; 候选=<code>' + Number(data.total_candidates) + '</code> 桶' +
       ' → 通过=<code>' + Number(data.passed_count) + '</code> 桶' +

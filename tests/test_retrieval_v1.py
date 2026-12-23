@@ -349,3 +349,31 @@ async def test_whole_phrase_beats_scattered_words(bucket_mgr):
     whole = await bucket_mgr.create(content="那天门口写着 蓝色陶罐 旧钥匙 五个字", importance=1, domain=["日常"])
     apart = await bucket_mgr.create(content="旧钥匙放在桌上，旁边是蓝色陶罐", importance=10, domain=["日常"])
     assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 旧钥匙")] == [whole, apart]
+
+
+@pytest.mark.asyncio
+async def test_debug_page_shows_the_same_order_as_the_real_search(bucket_mgr, monkeypatch):
+    import json
+
+    from web import search as web_search
+
+    ids = await _library(bucket_mgr)
+    _write(bucket_mgr, ids[0], resolved=True)
+    monkeypatch.setattr(web_search.sh, "_require_auth", lambda _request: None)
+    monkeypatch.setattr(web_search.sh, "bucket_mgr", bucket_mgr, raising=False)
+    routes = {}
+
+    class Mcp:
+        def custom_route(self, route, methods):
+            return lambda fn: routes.update({route: fn}) or fn
+
+    web_search.register(Mcp())
+
+    class Req:
+        query_params = {"q": "今天 蓝色陶罐 小事"}
+
+    data = json.loads((await routes["/api/breath-debug"](Req())).body)
+    real = await _ranked(bucket_mgr, "今天 蓝色陶罐 小事")
+    shown = [(r["id"], r["normalized"]) for r in data["results"] if r["passed_threshold"]]
+    assert real and shown == real == [(r["id"], r["normalized"]) for r in data["results"]][:len(real)]
+    assert data["passed_count"] == len(real)

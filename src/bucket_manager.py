@@ -1929,8 +1929,8 @@ class BucketManager:
     # 策略：主题域预筛 → 多维加权精排
     #
     # Ranking formula:
-    #   total = topic(×w_topic) + emotion(×w_emotion)
-    #           + time(×w_time) + importance(×w_importance)
+    #   total = topic(×w_topic) + emotion(×w_emotion) + semantic(×w_semantic) + bm25(×w_bm25)
+    #   time、importance 不进分数，只在同分时定先后（importance 先，time 后）
     #
     # Per-dimension scores (normalized to 0~1):
     #   topic     = rapidfuzz weighted match (name/tags/domain/body)

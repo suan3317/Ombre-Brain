@@ -14,7 +14,6 @@
 - bucket_manager：record_strong_signal() 推进 last_meaningful_at。
 - trace_core：event_at 读写/校验/清空，且不影响 age_decay。
 - tools/breath/surface.py：band 配额（4/4/2）端到端生效。
-- tools/breath/search.py：检索排序相邻 band 不可越界。
 - tools/migrate_last_meaningful_at.py：回填 = created、跳过已有值、
   mtime 写盘纪律、导入窗口报告。
 """
@@ -400,35 +399,6 @@ class TestSurfaceDefaultBandQuota:
         # 6 高 + 6 中 + 6 低，主段恰好 4/4/2；翻页在它之外
         main = result.split("=== 浮现记忆 ===")[1].split("=== 翻到的旧页 ===")[0]
         assert [main.count(f"[{band} · ") for band in "高中低"] == [4, 4, 2]
-
-
-# ============================================================
-# tools/breath/search.py：检索排序相邻 band 不可越界
-# ============================================================
-class TestSearchBandBoundary:
-    def test_enforce_band_order_keeps_high_band_first(self):
-        from tools.breath.search import _enforce_band_order
-
-        matches = [
-            {"id": "low_relevant", "metadata": {"importance": 2}},
-            {"id": "high_less_relevant", "metadata": {"importance": 9}},
-            {"id": "mid_mid", "metadata": {"importance": 6}},
-        ]
-        ordered = _enforce_band_order(matches)
-        assert [b["id"] for b in ordered] == ["high_less_relevant", "mid_mid", "low_relevant"]
-
-    def test_enforce_band_order_is_stable_within_band(self):
-        from tools.breath.search import _enforce_band_order
-
-        matches = [
-            {"id": "high_a", "metadata": {"importance": 8}},
-            {"id": "high_b", "metadata": {"importance": 10}},
-            {"id": "low_a", "metadata": {"importance": 1}},
-        ]
-        ordered = _enforce_band_order(matches)
-        # 稳定排序：high 段内部 high_a/high_b 的相对顺序（search() 给出的
-        # 相关度顺序）必须原样保留，不因为 importance 10>8 就交换。
-        assert [b["id"] for b in ordered if b["id"].startswith("high")] == ["high_a", "high_b"]
 
 
 # ============================================================
