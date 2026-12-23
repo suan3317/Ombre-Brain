@@ -114,7 +114,7 @@ def test_old_threshold_in_the_live_config_is_not_read(test_config):
     from bucket_manager import BucketManager
 
     test_config["matching"] = {"fuzzy_threshold": 50}
-    assert BucketManager(test_config).pass_score == 44
+    assert BucketManager(test_config).pass_score == 45
 
 
 # ---------- 没用上的次数：先后不乱 ----------

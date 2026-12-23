@@ -210,7 +210,7 @@ _RIPPLE_BOOST = 0.3        # 唤醒时 activation_count 增量
 
 # --- search 评分 ---
 _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，不窄化候选集）
-_DEFAULT_PASS_SCORE = 44       # 搜得到的最低分（0~100，不含时间分）
+_DEFAULT_PASS_SCORE = 45       # 搜得到的最低分（0~100，不含时间分）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _LITERAL_MATCH_BONUS = 25.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
