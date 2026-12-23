@@ -473,6 +473,28 @@ async def test_a_high_enough_top_semantic_hit_always_gets_in(bucket_mgr):
 
 
 @pytest.mark.asyncio
+async def test_only_hits_over_the_semantic_line_are_charged_for_not_being_used(bucket_mgr, monkeypatch):
+    """靠保底才进来的（0.57~0.65）不记"没用上"；到 0.65 的照旧记。"""
+    from tools import _runtime as rt
+    from tools.breath import search as breath_search
+    ids = await _filled(bucket_mgr, ["外婆的旧收音机", "阳台上的薄荷", "修好的自行车"])
+
+    class Engine:
+        enabled = True
+
+        async def search_similar(self, _query, top_k=10):
+            return [(ids[0], 0.65), (ids[1], 0.6499), (ids[2], 0.57)]
+    monkeypatch.setattr(rt, "bucket_mgr", bucket_mgr, raising=False)
+    monkeypatch.setattr(rt, "embedding_engine", Engine(), raising=False)
+    monkeypatch.setattr(rt, "fire_webhook", None, raising=False)
+    out = await breath_search.surface_search("量子力学 潜水艇", 10, 20000, "", -1, -1, [])
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    assert all(i in out for i in ids)
+    assert [await _streak(bucket_mgr, i) for i in ids] == [1, 0, 0]
+
+
+@pytest.mark.asyncio
 async def test_only_the_top_three_get_the_semantic_floor_and_plans_do_not_take_a_seat(bucket_mgr):
     ids = await _filled(bucket_mgr, ["外婆的旧收音机", "阳台上的薄荷", "修好的自行车", "晒干的橘子皮"])
     plan = await bucket_mgr.create(content="下周把书架装好", bucket_type="plan", domain=["日常"])
