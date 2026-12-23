@@ -22,6 +22,12 @@ from visit_clock import visit_day
 
 _POLICY = SurfacePolicyVM.default()
 _BAND_ZH = {"high": "高", "mid": "中", "low": "低"}
+_SUPERSEDE_ZH = {
+    "contradiction": "被推翻",
+    "state_transition": "状态已变化",
+    "plan_completed": "计划已完成",
+    "plan_abandoned": "计划已放弃",
+}
 
 
 def _meta(bucket: dict) -> dict:
@@ -115,6 +121,12 @@ def label(info: dict) -> str:
 
 
 def superseded_tag(bucket: dict) -> str:
-    """' [已被 <新桶 id> 取代]'；没被取代（或还没生效）就是空串。"""
-    target = superseded_by(_meta(bucket))
-    return _t(f" [已被 {target} 取代]", f" [superseded by {target}]") if target else ""
+    """' [已被 <新桶 id> 取代：状态已变化]'；没记种类就不写冒号后面那段，没被取代（或还没生效）是空串。"""
+    meta = _meta(bucket)
+    target = superseded_by(meta)
+    if not target:
+        return ""
+    kind = str(meta.get("supersede_type") or "").strip()
+    zh = f"：{_SUPERSEDE_ZH.get(kind, kind)}" if kind else ""
+    en = f": {kind}" if kind else ""
+    return _t(f" [已被 {target} 取代{zh}]", f" [superseded by {target}{en}]")

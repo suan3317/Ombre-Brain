@@ -376,6 +376,54 @@ async def test_superseded_is_still_found_and_names_the_new_one(house):
         assert old in out and "[已被 newer123 取代]" in out
 
 
+async def _found(query, max_results=10, tags=(), domain=""):
+    out = await surface_search(query=query, max_results=max_results, max_tokens=10000, domain=domain,
+                               valence=-1, arousal=-1, tag_filter=list(tags))
+    return [h.split("]")[0] for h in out.split("[bucket_id:")[1:]], out
+
+
+@pytest.mark.asyncio
+async def test_the_newer_one_comes_right_before_what_it_replaced(house):
+    text = "珊瑚胸针放在哪"
+    newest = await make(house, 5, content="后来改放在书房了")          # 搜的词一个都没写
+    middle = await make(house, 5, content="中间那次的安排", superseded_by=newest)
+    old = await make(house, 5, content=text, superseded_by=middle, supersede_type="state_transition")
+    ids, out = await _found("珊瑚胸针")
+    assert ids[:2] == [newest, old] and middle not in ids              # 连着取代，端最新的
+    assert f"[已被 {middle} 取代：状态已变化]" in out
+    assert (await _found("珊瑚胸针", max_results=1))[0] == [newest]     # 算在条数里，不够时留新的
+    assert f"[已被 {middle} 取代：状态已变化]" in (await _found(old))[1]  # 用 id 直接搜也写
+
+
+@pytest.mark.asyncio
+async def test_newer_and_older_both_found_are_put_together_newest_first(house):
+    newest = await make(house, 5, content="珊瑚胸针 改放书房")
+    middle = await make(house, 9, content="珊瑚胸针 改放客厅", superseded_by=newest)
+    old = await make(house, 10, content="珊瑚胸针 放门口", superseded_by=middle)
+    other = await make(house, 8, content="珊瑚胸针 是谁送的")
+    ids, _ = await _found("珊瑚胸针")
+    at = ids.index(newest)
+    assert ids[at:at + 3] == [newest, middle, old] and sorted(ids) == sorted([newest, middle, old, other])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", [None, {"type": "feel"}, {"deleted_at": FUTURE}, {"tags": ["别的"]}])
+async def test_unreachable_newer_one_leaves_only_the_label(house, newer):
+    target = "nosuchid" if newer is None else await make(house, 5, content="后来改放在书房了", **newer)
+    old = await make(house, 5, content="珊瑚胸针放在门口", superseded_by=target, tags=["首饰"])
+    ids, out = await _found("珊瑚胸针", tags=["首饰"])
+    assert ids == [old] and f"[已被 {target} 取代]" in out
+
+
+@pytest.mark.asyncio
+async def test_two_that_replace_each_other_do_not_loop(house):
+    a = await make(house, 5, content="珊瑚胸针 甲")
+    b = await make(house, 5, content="珊瑚胸针 乙", superseded_by=a)
+    patch(house, a, superseded_by=b)
+    ids, _ = await _found("珊瑚胸针")
+    assert sorted(ids) == sorted([a, b])
+
+
 @pytest.mark.asyncio
 async def test_superseded_core_or_seed_is_listed_for_the_owner(house):
     core = await make(house, 10, content="旧准则", pinned=True, superseded_by="newcore")

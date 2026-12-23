@@ -31,6 +31,7 @@ import asyncio
 
 from ombrebrain.policy.surfacing import SurfacePolicyVM
 from .. import _runtime as rt
+from ombrebrain.policy.surfacing import superseded_by
 from surface_pool import superseded_tag
 from utils import t as _t
 from ._verbatim import render_stored_bucket, stored_data_notice
@@ -93,6 +94,41 @@ def _resolved_tag(bucket: dict) -> str:
     if not bucket.get("metadata", {}).get("resolved"):
         return ""
     return f" [{_t('已结案', 'resolved')}]"
+
+
+def _searchable(bucket: dict) -> bool:
+    return _can_surface_search(bucket) and bucket["metadata"].get("type") not in (
+        "feel", "plan", "letter", "archived"
+    )
+
+
+async def _newer_first(matches: list, limit: int, fits) -> list:
+    """被取代的不许排在取代它的前面：新的在前，旧的紧跟，都算在 limit 里。
+
+    连着取代的（A→B→C）找最新的那条。取代者找不到、搜不出来，或不合这次的
+    domain/tags（fits），旧的就留在原位，靠抬头说明。
+    """
+    found = {b["id"]: b for b in matches}
+    groups: dict[str, list] = {}  # 领头的 id → [(离最新的有几步, 名次, 桶)]
+    for place, bucket in enumerate(matches[:limit]):
+        chain, seen = [bucket], {bucket["id"]}
+        while target := superseded_by(chain[-1]["metadata"]):
+            if target in seen:  # 互相取代，分不出新旧
+                chain = [bucket]
+                break
+            seen.add(target)
+            newer = found.get(target) or await rt.bucket_mgr.get(target)
+            if not newer:
+                break
+            chain.append(newer)
+        last = next(
+            (n for n in range(len(chain) - 1, 0, -1)
+             if chain[n]["id"] in found or (_searchable(chain[n]) and fits(chain[n]))), 0,
+        )
+        group = groups.setdefault(chain[last]["id"], [(0, -1, chain[last])])
+        if last:
+            group.append((last, place, bucket))
+    return [b for g in groups.values() for _, _, b in sorted(g, key=lambda x: x[:2])][:limit]
 
 
 async def _record_semantic_recall_streaks(bucket_ids: list, mark: int | None = None) -> None:
@@ -196,15 +232,16 @@ async def surface_search(
         rt.logger.error(f"Search failed / 检索失败: {e}")
         return _t("检索过程出错，请稍后重试。", "Search failed — please try again shortly.")
 
-    matches = [
-        b for b in matches
-        if _can_surface_search(b)
-        and b["metadata"].get("type") not in ("feel", "plan", "letter")
-    ]
-    matches = [b for b in matches if _bucket_has_tags(b["metadata"], tag_filter)]
+    matches = [b for b in matches if _searchable(b) and _bucket_has_tags(b["metadata"], tag_filter)]
     # 显式检索只按对不对题排，允许跨档；重要度只在同分时定先后（在 search() 里）。
     # 预算不够从最后一条往前省，第一名任何时候都在。
-    matches = matches[:max_results]
+    wanted = {d.lower() for d in domain_filter or []}
+
+    def fits(bucket: dict) -> bool:
+        domains = {str(d).lower() for d in bucket["metadata"].get("domain") or []}
+        return _bucket_has_tags(bucket["metadata"], tag_filter) and (not wanted or bool(domains & wanted))
+
+    matches = await _newer_first(matches, max_results, fits)
 
     results = []
     token_used = 0
