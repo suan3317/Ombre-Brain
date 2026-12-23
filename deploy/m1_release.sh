@@ -16,6 +16,9 @@
 #     这一关自己出毛病(临时容器起不来、pytest 装不上、超过 15 分钟)也一样停,不会跳过继续;报错会分开写。
 #     确定是关卡自己的毛病、又急着发:命令最前面加 CHATNEST_SKIP_GATE=1,只对这一次有效。
 #     (要 Silvia 本人说跳过才用;测试真没过的时候不许用它。)
+#   2026-12-23 起两个项目都多一步:build 前把源码文件的修改时间刷成现在,build 后逐个比对镜像里的文件和源码,
+#     有一个不一样就停,线上容器不动。起因:段 3、段 4 的提交在同一秒,VERSION 又一样长,docker 当它没变,
+#     镜像里留了旧的版本号。
 #   发版规矩(F,2026-12-22):Ombre 改了工具说明(增删工具、改名、改描述或参数),就连 chatnest 一起发,
 #     不单发 Ombre。先发 ombre,再发 chatnest(代码没变就用线上那个 commit 再 run 一次,重建容器)。
 #     不然房间的旧会话带着旧工具清单,5.6 / Fable 5.2 下一次 roll、编辑、切分支会撞一次前文校验的 400。
@@ -228,6 +231,27 @@ gate_chatnest() {
     </dev/null 2>&1
 }
 
+# image_matches_source <镜像>:镜像里的文件和这次的源码逐个比。只读,不联网,不挂数据。
+image_matches_source() {
+  local root="/srv/m1/build/$IMAGE"
+  [ "$KIND" = ombre ] || root="$root/full-stack"
+  sudo -n docker run --rm -i --network none -v "$root:/want:ro" --entrypoint python "$1" - <<'PY'
+import filecmp, os, sys
+same, bad = 0, []
+for folder, _, names in os.walk("/want"):
+    for name in names:
+        want = os.path.join(folder, name)
+        have = "/app" + want[len("/want"):]
+        if os.path.isfile(have):
+            if filecmp.cmp(want, have, shallow=False):
+                same += 1
+            else:
+                bad.append(want[len("/want/"):])
+print(f"一样 {same} 个,不一样 {len(bad)} 个" + (":" + "、".join(sorted(bad)[:20]) if bad else ""))
+sys.exit(1 if bad or same < 50 else 0)
+PY
+}
+
 mirror_state() {
   if sudo -n test -f "$MIRROR_ROOT/$MIRROR/MIRROR_VERSION"; then
     echo "代码镜像 $MIRROR_ROOT/$MIRROR: $(sudo -n sed -n 's/^commit=//p; s/^published_at=/发布于 /p' "$MIRROR_ROOT/$MIRROR/MIRROR_VERSION" | paste -sd' ')"
@@ -340,6 +364,8 @@ case "$MODE" in
     fi
     sudo -n mv "$STAGE/$IMAGE" "$IMAGE"
     sudo -n rmdir "$STAGE"
+    # docker 靠"大小 + 修改时间"认文件变没变;git archive 的时间是提交时刻,两个提交撞在同一秒就会漏
+    sudo -n find "$IMAGE" -type f -exec touch {} +
     echo "源码已换到 /srv/m1/build/$IMAGE(旧目录改名留着)"
 
     PREV_ID="$(D image inspect -f '{{.Id}}' $IMAGE:m1 2>/dev/null || true)"
@@ -359,6 +385,16 @@ case "$MODE" in
     fi
     NEW_ID="$(D image inspect -f '{{.Id}}' $IMAGE:m1)"
     echo "✅ build 完成: $IMAGE:$TAG"
+    if SAME_FILES="$(image_matches_source "$NEW_ID" 2>&1)"; then
+      echo "✅ 镜像和源码逐个比过: $SAME_FILES"
+    else
+      if [ -n "$PREV_ID" ]; then
+        D tag "$IMAGE:prev-build" $IMAGE:m1
+        [ "$SAME_COMMIT" = 0 ] || D tag "$IMAGE:prev-build" "$IMAGE:$TAG"
+        D rmi "$IMAGE:prev-build" >/dev/null 2>&1 || true
+      fi
+      fail "镜像和源码对不上($SAME_FILES)。没有重建任何容器,m1 标签已指回原来那版"
+    fi
     if [ "$KIND" = chatnest ] && [ "${SKIP_GATE:-0}" = 1 ]; then
       echo "⚠️  CHATNEST_SKIP_GATE=1:这一次跳过新镜像测试"
     elif [ "$KIND" = chatnest ]; then
