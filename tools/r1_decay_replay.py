@@ -12,6 +12,7 @@ tools/r1_extract.py 在副本上导出），在内存里模拟"接下来 60 个�
 用法：
   python tools/r1_decay_replay.py verify  data.json            # 和真引擎逐项对账
   python tools/r1_decay_replay.py run     data.json days.json  # 各步出数(JSON 到 stdout)
+  python tools/r1_decay_replay.py lanes   data.json days.json  # 修订 2:两条道翻页
   python tools/r1_decay_replay.py past    snap.json days.json  # 往回截的主段
 days.json: {"<家>": {"A": [...], "A_from": "YYYY-MM-DD"|null, "B": [...]}}，
 一天从早上 7 点切。A_from 之前没有确证，按日历天算；null = 全程没有确证。
@@ -237,10 +238,11 @@ def wake(home, rule, day, rng, rot):
                 out["dormant"].append(r)
                 left -= r["tok_full"]
     if rule.rotate and not blocked:
-        r = rot.pick(day["pool"], {x["id"] for x in main}, left)
-        if r:
-            out["rotate"].append(r)
-            left -= r["tok_full"]
+        for lane in rot.lanes(day):
+            r = lane[0].pick(lane[1], {x["id"] for x in main}, left)
+            if r:
+                out["rotate"].append(r)
+                left -= r["tok_full"]
     if not blocked and rng.random() < 0.03:
         p = [r for r in day["chance"] if r["id"] not in seen]
         if p:
@@ -263,6 +265,9 @@ class Rotation:
         self.last, self.queue, self.n, self.circles, self.first = {}, [], 0, [], first
         self.size = 0
 
+    def lanes(self, day):
+        return [(self, day["pool"])]
+
     def pick(self, pool, main_ids, left):
         self.n += 1
         ok = {r["id"]: r for r in pool}
@@ -272,6 +277,8 @@ class Rotation:
                 self.circles.append((self.size, self.n - self.start))
             if self.first == "old":
                 order = sorted(ok, key=lambda i: (self.last.get(i, 0), ok[i]["created_t"], i))
+            elif self.first == "page":
+                order = list(ok)  # pool 已按主段次序排好:接着主段往下翻
             else:
                 order = sorted(ok, key=lambda i: (self.last.get(i, 0), i))
             self.size, self.start = len(order), self.n
@@ -286,6 +293,22 @@ class Rotation:
         for i in s:
             self.last[i] = self.n
         self.queue = [i for i in self.queue if i not in s]
+
+
+class TwoLanes:
+    """修订 2:高档一条道、中低档一条道(中排完再排低),每次各出至多 1 条。"""
+
+    def __init__(self, first="page"):
+        self.hi, self.lo = Rotation(first), Rotation(first)
+        self.circles, self.size, self.queue = [], 0, []
+
+    def lanes(self, day):
+        by = day["by"]
+        return [(self.hi, by["high"]), (self.lo, by["mid"] + by["low"])]
+
+    def shown(self, ids):
+        self.hi.shown(ids)
+        self.lo.shown(ids)
 
 
 # ---------- 对账 ----------
@@ -516,9 +539,72 @@ def past(snaps, days):
     return out
 
 
+def lanes(data, days, horizon=600):
+    """修订 2 补跑:最终组合(尾巴甲)上,一个位 / 两条道翻页 / 两条道最老先。"""
+    out = {}
+    for h, d in data.items():
+        home, res = Home(d), {}
+        month0 = home.now0.date().replace(day=1)
+        month = {r["id"] for r in home.rows if eligible(r) and r["band"] == "mid" and sday(r["created_t"]) >= month0}
+        base = [r for r in home.rows if eligible(r)]
+        for ck in ("A", "B"):
+            ev = make_clock(ck, home.now0, days[h])
+            at = 10 if (h == "rio" and ck == "B") else 0
+            old = {b: {r["id"] for r in base if r["band"] == b and ev.age(r["created_t"], at) > KNEE} for b in BANDS}
+            fin = dict(min_weight=0.0, order="engine", cold="none", shape="power", rounded=False, rotate=True,
+                       passive=False, superseded_out=True)
+            cases = {"线上": (Rule("0"), None, make_clock("natural", home.now0, None)),
+                     "一个位": (Rule("8", **fin), lambda: Rotation("id"), ev),
+                     "两条道": (Rule("9", **fin), lambda: TwoLanes("page"), ev),
+                     "两条道·最老先": (Rule("9o", **fin), lambda: TwoLanes("old"), ev)}
+            for name, (rule, mk, clk) in cases.items():
+                daily = [rank_day(home, rule, clk, t) for t in range(1, DAYS + 1)]
+                cov, tok, tok1, full, dup, nrot, q442, bad = {b: [] for b in BANDS}, [], [], [], 0, [], 0, 0
+                for s in range(RUNS):
+                    rng, rot, seen, done = random.Random(10_000 + s), (mk() if mk else None), set(), None
+                    for t, day in enumerate(daily, 1):
+                        o = wake(home, rule, day, rng, rot)
+                        ids = [r["id"] for k in ("main", "dormant", "rotate", "chance") for r in o[k]]
+                        dup += len(ids) - len(set(ids))
+                        bad += sum(r["dont_surface"] or r["anchor"] or r["seed"] for k in ("main", "rotate") for r in o[k])
+                        if rule.superseded_out:
+                            bad += sum(bool(r["superseded_by"]) for k in ("main", "rotate", "chance") for r in o[k])
+                        q442 += [sum(r["band"] == b for r in o["main"]) for b in BANDS] == [4, 4, 2]
+                        nrot.append(len(o["rotate"]))
+                        seen |= set(ids)
+                        if done is None and month and month <= seen:
+                            done = t
+                        tok.append(o["tokens"])
+                        if t <= 10:
+                            tok1.append(o["tokens"])
+                    full.append(done or 999)
+                    for b in BANDS:
+                        cov[b].append(len(old[b] & seen))
+                x = dict(old={b: [mr(cov[b]), len(old[b])] for b in BANDS}, month=[len(month), mr(full)],
+                         tokens=mr(tok), tokens_first10=mr(tok1), dup=dup, bad=bad, quota442=q442, rot_per_wake=mr(nrot))
+                if mk:
+                    rng, rot, circ, seen = random.Random(1), mk(), {}, set()
+                    ls = {"高": rot.hi, "中低": rot.lo} if isinstance(rot, TwoLanes) else {"全": rot}
+                    pool = None
+                    for t in range(1, horizon + 1):
+                        day = rank_day(home, rule, clk, t)
+                        pool = pool or {r["id"] for r in day["pool"]}
+                        o = wake(home, rule, day, rng, rot)
+                        for k, v in ls.items():
+                            if v.circles and k not in circ:
+                                circ[k] = v.circles[0]
+                        seen |= {r["id"] for q in ("main", "rotate") for r in o[q]}
+                        if len(circ) == len(ls):
+                            break
+                    x.update(circle=circ, missed=len(pool - seen))
+                res[f"{ck} {name}"] = x
+        out[h] = res
+    return out
+
+
 if __name__ == "__main__":
     mode, args = sys.argv[1], [json.load(open(p, encoding="utf-8")) for p in sys.argv[2:]]
     if mode == "verify":
         verify(*args)
     else:
-        json.dump({"run": run, "past": past}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)
+        json.dump({"run": run, "past": past, "lanes": lanes}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)
