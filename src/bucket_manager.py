@@ -2209,6 +2209,11 @@ class BucketManager:
                         bucket["vector_match"] = True
                     else:
                         bucket.pop("vector_match", None)
+                    # 够不到语义线、全靠保底放进来的：线是我们放宽的，不把"没用上"记在它头上。
+                    if bucket.get("vector_match") and semantic_score < _VECTOR_RECALL_THRESHOLD:
+                        bucket["lifted_in"] = True
+                    else:
+                        bucket.pop("lifted_in", None)
                     scored.append(bucket)
             except Exception as e:
                 logger.warning(

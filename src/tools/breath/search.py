@@ -204,7 +204,7 @@ async def surface_search(
     budget_blocked = False
     budget_blocked_count = 0
     touched_ids: list = []   # 性能 P2：浮现后统一在后台 touch，不在响应路径逐条 await
-    semantic_recall_ids: list = []  # v3 Commit B：纯语义命中(vector_match)才计负反馈 streak
+    semantic_recall_ids: list = []  # v3 Commit B：纯语义命中(vector_match)才计负反馈 streak，靠保底进来的不计
     for i, bucket in enumerate(matches):
         meta = bucket["metadata"]
         bucket_id = bucket["id"]
@@ -224,7 +224,7 @@ async def surface_search(
         results.append(rendered)
         token_used += entry_tokens
         touched_ids.append(bucket_id)
-        if bucket.get("vector_match"):
+        if bucket.get("vector_match") and not bucket.get("lifted_in"):
             semantic_recall_ids.append(bucket_id)
 
     # 性能 P2：把 touch 移出响应路径 —— 浮现完的桶在后台一次性更新激活，
