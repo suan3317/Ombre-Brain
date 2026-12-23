@@ -203,13 +203,9 @@ async def surface_search(
         and b["metadata"].get("type") not in ("feel", "plan", "letter")
     ]
     matches = [b for b in matches if _bucket_has_tags(b["metadata"], tag_filter)]
-    # v3 Commit C 定稿不变量："检索排序相邻 band 不可越界"——高 band 的结果
-    # 永远排在中/低 band 之前，band 内部保留 bucket_mgr.search() 自身的
-    # 相关度排序（稳定排序，不重新计算 within-band 分数；band 之间不比较
-    # 相关度强弱，只比较 band 高低）。
-    # 先按分数取够条数，再排档：谁能端回由对不对题决定，档只管端回来的次序。
-    # 反过来的话，词一常见，低档的分数第一也会被整个挤掉。
-    matches = _enforce_band_order(matches[:max_results])
+    # 显式检索只按对不对题排，允许跨档；重要度只在同分时定先后（在 search() 里）。
+    # 预算不够从最后一条往前省，第一名任何时候都在。
+    matches = matches[:max_results]
 
     results = []
     token_used = 0
@@ -228,7 +224,7 @@ async def surface_search(
         else:
             header = f"[bucket_id:{bucket_id}]"
         rendered, entry_tokens = render_stored_bucket(bucket, header + superseded_tag(bucket))
-        if token_used + entry_tokens > max_tokens:
+        if i and token_used + entry_tokens > max_tokens:
             budget_blocked = True
             budget_blocked_count = len(matches) - i
             break

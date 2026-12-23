@@ -265,12 +265,12 @@ async def test_importance_never_decides_who_gets_in(bucket_mgr, score):
             _write(bucket_mgr, i, importance=importance)
         seen.append(dict(await _ranked(bucket_mgr)))
     assert set(seen[0]) == set(seen[1])
-    assert all(seen[1][i] > seen[0][i] for i in seen[0])  # 但还是影响先后
+    assert seen[0] == seen[1]  # 分数里也没有它，只在同分时定先后
 
 
 @pytest.mark.asyncio
-async def test_low_band_best_match_is_not_pushed_out_by_the_ten_limit(bucket_mgr, monkeypatch):
-    """分数第一的低档条目要端回来；端回来的次序仍是高档在前。"""
+async def test_most_relevant_comes_first_across_bands_and_survives_any_budget(bucket_mgr, monkeypatch):
+    """最相关的排第一，不管什么档；预算再紧也从后往前省，第一名不丢。"""
     import re
 
     from tools.breath import search as breath_search
@@ -295,6 +295,17 @@ async def test_low_band_best_match_is_not_pushed_out_by_the_ten_limit(bucket_mgr
     monkeypatch.setattr(bucket_mgr, "search", fake_search)
     monkeypatch.setattr(bucket_mgr, "touch_many", no_touch)
     monkeypatch.setattr(breath_search, "_semantic_scores", no_vectors)
-    out = await breath_search.surface_search("常见词", 10, 20000, "", -1, -1, [])
-    order = re.findall(r"bucket_id:(b\d\d)", out)
-    assert order == [f"b{n:02d}" for n in range(1, 10)] + ["b00"]
+    for budget, count in ((20000, 10), (60, None), (1, 1)):
+        out = await breath_search.surface_search("常见词", 10, budget, "", -1, -1, [])
+        order = re.findall(r"\[bucket_id:(b\d\d)\]", out)
+        assert order == [f"b{n:02d}" for n in range(len(order))] and order
+        assert count is None or len(order) == count
+        assert ("预算不足" in out) == (len(order) < 10)
+
+
+def test_ties_go_to_importance_then_newer_then_id(bucket_mgr):
+    rows = [("a", 60.0, 3, 0.9), ("b", 59.5, 9, 0.1), ("c", 59.2, 9, 0.8), ("e", 58.9, 10, 1.0), ("d", 58.9, 10, 1.0)]
+    order = bucket_mgr._order_by_relevance(
+        [{"id": i, "score": s} for i, s, _, _ in rows], {i: (-m, -t, i) for i, _, m, t in rows})
+    # e、d 离第一名 1.1 分，不算同分：再重要也不越过去
+    assert [b["id"] for b in order] == ["c", "b", "a", "d", "e"]

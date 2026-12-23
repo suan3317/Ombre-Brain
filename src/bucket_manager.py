@@ -213,6 +213,7 @@ _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，�
 _DEFAULT_PASS_SCORE = 42       # 搜得到的最低分（0~100，不含时间和重要度）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
+_TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，同分才看重要度、再看新旧
 _LITERAL_MATCH_BONUS = 25.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
 # topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
@@ -2034,6 +2035,7 @@ class BucketManager:
         # --- Layer 2: weighted multi-dim ranking ---
         # --- 第二层：多维加权精排 ---
         scored = []
+        ties: dict[str, tuple] = {}
         for bucket in candidates:
             meta = bucket.get("metadata", {})
 
@@ -2082,10 +2084,8 @@ class BucketManager:
                 # 过不过线只看对不对题。时间掺进来，她每来一天老记忆就低一点，线定多少
                 # 都会慢慢搜不到；重要度掺进来，不重要的更难搜到。这两样只管搜到的谁在前。
                 pass_score = (total / weight_sum) * 100 if weight_sum > 0 else 0
-                total += time_score * self.w_time + importance_score * self.w_importance
-                weight_sum += self.w_time + self.w_importance
-                # Normalize to 0~100 for readability
-                normalized = (total / weight_sum) * 100 if weight_sum > 0 else 0
+                # 排序也只看对不对题；重要度和时间只在同分时定先后（见 _order_by_relevance）。
+                normalized = pass_score
 
                 # 字面命中加分 + 召回保障：修复短查询（如 2 字"杭州"）即使正文里有也
                 # 因加权分被各维度稀释到过线分以下而整条搜不到。
@@ -2107,6 +2107,7 @@ class BucketManager:
                     if meta.get("resolved", False):
                         normalized *= _RESOLVED_RANK_PENALTY
                     bucket["score"] = round(normalized, 2)
+                    ties[bucket["id"]] = (-importance_score, -time_score, bucket["id"])
                     if semantic_match and not text_match:
                         bucket["vector_match"] = True
                     else:
@@ -2119,8 +2120,20 @@ class BucketManager:
                 )
                 continue
 
-        scored.sort(key=lambda x: x["score"], reverse=True)
-        return scored[:limit]
+        return self._order_by_relevance(scored, ties)[:limit]
+
+    @staticmethod
+    def _order_by_relevance(scored: list[dict], ties: dict[str, tuple]) -> list[dict]:
+        """相关的在前。和一组里最高的那条相差不到 _TIE_WIDTH 分算同分，
+        同分先看重要度，再看新旧，最后按 id。"""
+        ranked = sorted(scored, key=lambda b: b["score"], reverse=True)
+        out: list[dict] = []
+        while ranked:
+            top = ranked[0]["score"]
+            n = sum(1 for b in ranked if top - b["score"] < _TIE_WIDTH)
+            out += sorted(ranked[:n], key=lambda b: ties[b["id"]])
+            ranked = ranked[n:]
+        return out
 
     # ---------------------------------------------------------
     # 三个评分维度的纯函数实现已拆到 bucket_scoring.py；这里保留同名
