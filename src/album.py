@@ -69,9 +69,10 @@ _ID_RE = re.compile(r"^[0-9a-f]{12}$")
 class AlbumError(ValueError):
     """用户可见的错误（格式不对、太大、找不到……），带稳定的 code。"""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, fields: dict[str, str] | None = None):
         super().__init__(message)
         self.code = code
+        self.fields = fields or {}   # 哪一格出了什么问题；网页写在那一格旁边
 
 
 # ---------------------------------------------------------------- 路径
@@ -137,12 +138,6 @@ def _exif_taken_at(img) -> str:
 
 # ---------------------------------------------------------------- 文本清洗
 
-def _fit(text: str, label: str, limit: int, problems: list[str]) -> str:
-    if len(text) > limit:
-        problems.append(f"{label}太长（{len(text)} 字，上限 {limit}，超了 {len(text) - limit}）")
-    return text
-
-
 def _clean_line(value) -> str:
     return str(value or "").replace("\r", " ").replace("\n", " ").strip()
 
@@ -165,14 +160,20 @@ def _split_list(value) -> list[str]:
 
 def _clean_fields(fields: dict) -> dict:
     """整理传进来的字段。有一样存不全就整次报错，一样都不写。"""
-    problems: list[str] = []
+    problems: dict[str, list[str]] = {}
     out: dict = {}
+
+    def fit(key: str, label: str, text: str, limit: int) -> str:
+        if len(text) > limit:
+            problems.setdefault(key, []).append(f"{label}太长（{len(text)} 字，上限 {limit}，超了 {len(text) - limit}）")
+        return text
+
     if "title" in fields:
-        out["title"] = _fit(_clean_line(fields["title"]), "标题", TITLE_MAX, problems)
+        out["title"] = fit("title", "标题", _clean_line(fields["title"]), TITLE_MAX)
     if "note" in fields:
-        out["note"] = _fit(_clean_text(fields["note"]), "说明", NOTE_MAX, problems)
+        out["note"] = fit("note", "说明", _clean_text(fields["note"]), NOTE_MAX)
     if "taken_at" in fields:
-        out["taken_at"] = _fit(_clean_line(fields["taken_at"]), "拍摄时间", TAKEN_AT_MAX, problems)
+        out["taken_at"] = fit("taken_at", "拍摄时间", _clean_line(fields["taken_at"]), TAKEN_AT_MAX)
     for key, label, max_items, max_len in (
         ("tags", "标签", TAG_MAX_ITEMS, TAG_MAX_LEN),
         ("linked_buckets", "关联桶", LINKED_MAX_ITEMS, LINKED_MAX_LEN),
@@ -181,11 +182,12 @@ def _clean_fields(fields: dict) -> dict:
             continue
         out[key] = _split_list(fields[key])
         if len(out[key]) > max_items:
-            problems.append(f"{label}太多（{len(out[key])} 个，上限 {max_items}，超了 {len(out[key]) - max_items}）")
+            problems.setdefault(key, []).append(f"{label}太多（{len(out[key])} 个，上限 {max_items}，超了 {len(out[key]) - max_items}）")
         for item in out[key]:
-            _fit(item, f"{label}“{item[:20]}…”", max_len, problems)
+            fit(key, f"{label}“{item[:20]}…”", item, max_len)
     if problems:
-        raise AlbumError("OB-AL07", "；".join(problems) + "。这次一样都没写。")
+        said = {key: "；".join(lines) for key, lines in problems.items()}
+        raise AlbumError("OB-AL07", "；".join(said.values()) + "。这次一样都没写。", said)
     return out
 
 

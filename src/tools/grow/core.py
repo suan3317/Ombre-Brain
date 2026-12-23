@@ -160,8 +160,8 @@ async def grow_items(items: list, cited: str = "") -> str:
             continue
         extra = sorted(set(it) - {"content"}) if isinstance(it, dict) else []
         if extra:
-            fits.add(f"items 第 {n} 条多了 {'、'.join(map(str, extra))}，这里只收正文",
-                     f"items #{n} has {', '.join(map(str, extra))}; only the text itself is accepted")
+            fits.add(f"items 第 {n} 条多了字段 {'、'.join(map(str, extra))}，每条只收 content",
+                     f"items #{n} has extra field(s) {', '.join(map(str, extra))}; each item only takes content")
         size_err = check_content_size(s)
         if size_err:
             fits.add(f"items 第 {n} 条：{size_err}", f"items #{n}: {size_err}")

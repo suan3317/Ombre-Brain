@@ -268,7 +268,7 @@ feel 桶自身：
 
 ## 3. MCP 工具规格（共 14 个）
 
-> **写不全就整次报错**：写入类工具动手前先查一遍（`tools/_fits.py`；相册在 `album.py`），有一项放不下或不合法，就说清哪项、上限、超了多少，一样都不写。例外是 hold / grow / file_save 的 `cited`：正文照存，回执列出没记上的。
+> **写不全就整次报错**：写入类工具动手前先查一遍（`tools/_fits.py`；相册在 `album.py`），有一项放不下或不合法，就说清哪项、上限、超了多少，一样都不写。例外是 hold / grow / file_save / trace 的 `cited`：正文照存，回执列出没记上的。
 >
 > **单连接器（iter 2.2）**：claude.ai 的 5 工具上限已解除，14 个工具合并回一个连接器 `/mcp`。
 > 历史上（iter 2.1）曾因该上限拆成主 `mcp`（`/mcp`，5 个）+ 副 `mcp_extra`（`/mcp-extra`，7 个）两个 FastMCP 实例。

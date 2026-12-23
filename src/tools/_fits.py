@@ -10,17 +10,18 @@ tools/_fits.py — 动手写之前，先看这次传的写不写得全
 - 不写任何东西
 - 不管 cited：引用没记上不拦正文，由 _common.cite 在回执里列出来
 
-对外暴露：Refused / refusal / Fits / check_fits
+对外暴露：Refused / refusal / is_real_date / Fits / check_fits
 ========================================
 """
 
 import math
+import re
 
 from bucket_manager import (
     _MAX_DOMAIN_CHARS, _MAX_DOMAINS, _MAX_TAG_CHARS, _MAX_TAGS,
     _MEANING_ITEM_MAX, _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS, _WHY_REMEMBERED_MAX,
 )
-from utils import _BUCKET_NAME_MAX_LEN, t as _t
+from utils import _BUCKET_NAME_MAX_LEN, parse_iso_datetime, t as _t
 
 from . import _runtime as rt
 
@@ -31,6 +32,15 @@ class Refused(Exception):
 
 def refusal(message: str) -> str:
     return f"{message}\n" + _t("这次一样都没写。", "Nothing was written this time.")
+
+
+def is_real_date(text: str) -> bool:
+    """信按日期的文字排先后：写"去年冬天"会永远排成最新的一封。"""
+    try:
+        parse_iso_datetime(text)
+    except (ValueError, TypeError):
+        return False
+    return bool(re.match(r"\d{4}-\d{2}-\d{2}", text))
 
 
 class Fits:

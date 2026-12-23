@@ -807,12 +807,15 @@ def _cited_ids(cited) -> list[str]:
 
 async def cite(cited, *, source: str, location: str = "") -> str:
     """记引用，返回接在回执后面的话：全记上了是空串，没记上的一条条列出来。正文已经存好，不受影响。"""
-    recorded = await resolve_citations(cited, source=source, location=location)
+    return uncited_note(cited, await resolve_citations(cited, source=source, location=location))
+
+
+def uncited_note(cited, recorded: list[str]) -> str:
     missed = [c for c in _cited_ids(cited) if c not in recorded]
     if not missed:
         return ""
-    return "\n⚠️ " + _t(f"正文存好了，但这些引用没记上（多半是编号不对）: {', '.join(missed)}",
-                       f"Saved, but these citations were not recorded (likely a wrong id): {', '.join(missed)}")
+    return "\n⚠️ " + _t(f"这些引用没记上（多半是编号不对），别的不受影响: {', '.join(missed)}",
+                       f"These citations were not recorded (likely a wrong id); everything else is unaffected: {', '.join(missed)}")
 
 
 async def resolve_citations(cited, *, source: str, location: str = "") -> list[str]:

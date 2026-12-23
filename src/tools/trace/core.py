@@ -35,7 +35,7 @@ from memory_messages import resolved_hint
 from utils import parse_bool, parse_iso_datetime, sanitize_name, t as _t
 from .. import _runtime as rt
 from .._fits import Fits, Refused, check_fits, refusal
-from .._common import check_content_size, check_metadata_size, check_pinned_quota, resolve_citations
+from .._common import check_content_size, check_metadata_size, check_pinned_quota, resolve_citations, uncited_note
 
 _STATUSES = ("active", "resolved", "abandoned")
 
@@ -372,11 +372,6 @@ async def _apply_fields(
     fits = check_fits(updates, meta)
     if fits.problems:
         raise Refused(fits.message())
-    if cited:
-        unknown = [c for c in dict.fromkeys(x.strip() for x in cited.split(",")) if c and not await rt.bucket_mgr.get(c)]
-        if unknown:
-            raise Refused(_t(f"cited 里有不存在的桶: {', '.join(unknown)}",
-                              f"cited has unknown buckets: {', '.join(unknown)}"))
 
     if not updates and not superseded_by:
         # cited 可以是本次 trace() 调用唯一想做的事（"什么都没改，只是想标记
@@ -384,11 +379,13 @@ async def _apply_fields(
         if cited:
             recorded = await resolve_citations(cited, source=bucket_id, location="trace")
             if recorded:
-                return _t(f"已记引用: {', '.join(recorded)}", f"Citations recorded: {', '.join(recorded)}")
+                return _t(
+                    f"已记引用: {', '.join(recorded)}", f"Citations recorded: {', '.join(recorded)}",
+                ) + uncited_note(cited, recorded)
             return _t(
                 "没有成功记录任何引用（bucket_id 不存在或记账失败）。",
                 "No citations were recorded (bucket_id doesn't exist or bookkeeping failed).",
-            )
+            ) + uncited_note(cited, recorded)
         return _t("没有任何字段需要修改。", "No fields to change.")
 
     # --- plan 桶：status / content 改变时追加 change_log ---
@@ -490,9 +487,5 @@ async def _apply_fields(
         changed += digested_hidden if updates["digested"] else digested_unhidden
     if cited_recorded:
         changed += (", " if changed else "") + f"cited={','.join(cited_recorded)}"
-    if cited and not cited_recorded:
-        changed += (", " if changed else "") + _t("cited 没记上（记账失败）", "cited not recorded (bookkeeping failed)")
-    if not changed:
-        return superseded_note
-    receipt = _t(f"已修改记忆桶 {bucket_id}: {changed}", f"Updated bucket {bucket_id}: {changed}")
-    return "\n".join(x for x in (superseded_note, receipt, related_note) if x)
+    receipt = _t(f"已修改记忆桶 {bucket_id}: {changed}", f"Updated bucket {bucket_id}: {changed}") if changed else ""
+    return "\n".join(x for x in (superseded_note, receipt, related_note) if x) + uncited_note(cited, cited_recorded)

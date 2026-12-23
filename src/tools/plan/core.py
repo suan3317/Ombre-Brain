@@ -28,13 +28,12 @@ breath 中。
 ========================================
 """
 
-import re
 from typing import Optional
 
 from .. import _runtime as rt
-from .._fits import Fits, check_fits
+from .._fits import Fits, check_fits, is_real_date
 from .._common import check_content_size, check_metadata_size, check_query_size
-from utils import parse_iso_datetime, strip_wikilinks, get_ai_name, t as _t
+from utils import strip_wikilinks, get_ai_name, t as _t
 from .lock import (  # noqa: F401  (re-export for tests / web)
     PERMANENT_UNLOCK_DATE,
     author_side,
@@ -182,15 +181,9 @@ async def letter_write(
     fits = Fits()
     for label, value in (("author", author), ("user_name", user_name), ("title", title), ("ai_name", ai_name)):
         fits.text(label, value, 120)
-    if date.strip():
-        # 信按日期的文字排先后：写"去年冬天"会永远排成最新的一封。
-        try:
-            if not re.match(r"\d{4}-\d{2}-\d{2}", date.strip()):
-                raise ValueError(date)
-            parse_iso_datetime(date.strip())
-        except (ValueError, TypeError):
-            fits.add(f"date={date!r} 不对（要写成 2026-12-23 这样的真日期，别的说法写进正文）",
-                     f"date={date!r} is invalid (use a real date like 2026-12-23; put other wording in the letter)")
+    if date.strip() and not is_real_date(date.strip()):
+        fits.add(f"date={date!r} 不对（要写成 2026-12-23 这样的真日期，别的说法写进正文）",
+                 f"date={date!r} is invalid (use a real date like 2026-12-23; put other wording in the letter)")
     if fits.problems:
         return fits.refusal()
 

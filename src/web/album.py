@@ -45,7 +45,7 @@ def _buckets_dir() -> str:
 
 def _err(e: Exception, status: int = 400) -> Response:
     code = getattr(e, "code", "")
-    return JSONResponse({"error": str(e), "code": code}, status_code=status)
+    return JSONResponse({"error": str(e), "code": code, "fields": getattr(e, "fields", {})}, status_code=status)
 
 
 def _ingest_authorized(request: Request) -> bool:

@@ -30,6 +30,8 @@ class Dehy:
 
 @pytest.fixture
 def house(bucket_mgr, monkeypatch, tmp_path):
+    import server  # noqa: F401  先载入：它第一次载入时会把 rt 换成自己的
+
     async def started():
         return None
     for key, value in {
@@ -185,7 +187,7 @@ async def test_file_save_lists_unrecorded_citations(srv, house):
 @pytest.mark.parametrize("items,said", [
     (["好的", "  ", "也好"], ["第 2 条是空的"]),
     (["好的", 7, None], ["第 2 条要是一段文字", "第 3 条要是一段文字"]),
-    ([{"content": "好的", "importance": 9}], ["第 1 条多了 importance"]),
+    ([{"content": "好的", "importance": 9}], ["第 1 条多了字段 importance", "每条只收 content"]),
     (["好的", "字" * 20000], ["第 2 条"]),
 ])
 async def test_grow_items_name_the_bad_one_and_write_none(house, items, said):
@@ -311,7 +313,98 @@ async def test_album_upload_route_reports_the_real_length(house, monkeypatch):
     request = SimpleNamespace(headers={"content-type": "application/json"}, path_params={"album_id": entry["id"]})
     for key in (("POST", "/api/album"), ("PATCH", "/api/album/{album_id}")):
         response = await routes[key](request)
-        assert response.status_code == 400 and "9000 字" in json.loads(response.body)["error"]
+        said = json.loads(response.body)
+        assert response.status_code == 400 and "9000 字" in said["error"]
+        assert list(said["fields"]) == ["note"] and "OB-" not in said["fields"]["note"]
+
+
+# ---------------------------------------------------------------- 网页写信、改信
+
+@pytest.fixture
+def letter_api(house, monkeypatch):
+    import json
+    from web import letters as web
+    routes = {}
+
+    class Mcp:
+        def custom_route(self, path, methods):
+            return lambda fn: routes.setdefault((methods[0], path), fn)
+    web.register(Mcp())
+    monkeypatch.setattr(web.sh, "_require_auth", lambda _r: None)
+    monkeypatch.setattr(web.sh, "bucket_mgr", house, raising=False)
+    monkeypatch.setattr(web.sh, "dehydrator", Dehy(), raising=False)
+
+    async def call(method, path, body, letter_id=""):
+        async def read(_request):
+            return body
+        monkeypatch.setattr(web.sh, "_read_json_object", read)
+        response = await routes[(method, path)](SimpleNamespace(path_params={"letter_id": letter_id}, query_params={}))
+        return response.status_code, json.loads(response.body)
+    return call
+
+
+WEB_LETTER = [
+    ({"title": "字" * 121}, "title", ["标题", "121 字", "最多 120", "多了 1 字"]),
+    ({"user_name": "字" * 125}, "user_name", ["署名", "多了 5 字"]),
+    ({"date": "去年冬天"}, "date", ["2026-12-23"]),
+    ({"date": "2026-02-31"}, "date", ["2026-12-23"]),
+    ({"content": "字" * 20000}, "content", ["正文", "KB", "汉字"]),
+    ({"content": "  "}, "content", ["不能是空的"]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields,key,said", WEB_LETTER)
+async def test_web_letter_says_which_box_and_writes_nothing(house, letter_api, fields, key, said):
+    whole = {"author": "user", "content": "正文", "title": "原标题", "date": "2026-12-23"}
+    _, made = await letter_api("POST", "/api/letter", whole)
+    meta = (await house.get(made["id"]))["metadata"]
+    assert (meta["title"], meta["letter_date"], meta["author"]) == ("原标题", "2026-12-23", "user")
+    before = _everything(house.base_dir)
+    for reply in (
+        await letter_api("POST", "/api/letter", {**whole, **fields}),
+        await letter_api("PATCH", "/api/letter/{letter_id}", fields, made["id"]),
+    ):
+        assert reply[0] == 400 and list(reply[1]["fields"]) == [key], reply
+        assert all(s in reply[1]["fields"][key] for s in said), reply
+        assert "OB-" not in reply[1]["error"]
+    assert _everything(house.base_dir) == before
+
+
+@pytest.mark.asyncio
+async def test_web_letter_reports_every_box_at_once_and_the_unlock_time(house, letter_api):
+    status, reply = await letter_api("POST", "/api/letter", {
+        "author": "user", "content": "正文", "title": "字" * 130, "date": "不知道"})
+    assert status == 400 and set(reply["fields"]) == {"title", "date"}
+    status, reply = await letter_api("POST", "/api/letter", {
+        "author": "user", "content": "正文", "lock_type": "timed", "unlock_date": "2020-01-01"})
+    assert status == 400 and list(reply["fields"]) == ["unlock_date"]
+    assert await house.list_all() == []
+
+
+@pytest.mark.asyncio
+async def test_web_letter_at_the_limit_is_stored_whole(house, letter_api):
+    _, made = await letter_api("POST", "/api/letter", {"author": "user", "content": "正文", "title": "字" * 120})
+    assert (await house.get(made["id"]))["metadata"]["title"] == "字" * 120
+    assert (await letter_api("PATCH", "/api/letter/{letter_id}", {"title": ""}, made["id"]))[0] == 200
+    assert not (await house.get(made["id"]))["metadata"].get("title")
+
+
+def test_web_forms_do_not_cut_or_lose_what_she_typed():
+    """框自己不许截短；没存成时在清空表单之前就返回；改信不再用一关就没的弹窗。"""
+    import pathlib
+    import re
+    page = (pathlib.Path(__file__).parent.parent / "frontend" / "dashboard.html").read_text(encoding="utf-8")
+    for box in ("letter-title", "letter-edit-title", "album-title", "album-lb-title"):
+        assert "maxlength" not in re.search(rf'<input[^>]*id="{box}"[^>]*>', page).group(0)
+    for name, clears in (
+        ("sendLetter", "getElementById('letter-content').value = ''"),
+        ("saveLetterEdit", "classList.remove('open')"),
+        ("uploadAlbum", "_resetAlbumAddForm()"),
+    ):
+        body = page.split(f"async function {name}(", 1)[1].split("\n}\n", 1)[0]
+        assert body.index("submitForm(") < body.index("if (!d) return;") < body.index(clears)
+    assert "prompt(" not in page.split("function editLetter(", 1)[1].split("\n}\n", 1)[0]
 
 
 # ---------------------------------------------------------------- 画像 / 暗房

@@ -631,7 +631,6 @@ class TestTraceWritesAllOrNothing:
         {"meaning_replace": ["长" * 2001]},
         {"media_append": [{"title": "没有路径"}]},
         {"media_append": [{"path": "a.png", "note": "长" * 501}]},
-        {"cited": "nope"},
         {"pinned": 1, "importance": 3},
         {"delete": True},
         {"delete_reason": "不要了"},
@@ -647,6 +646,17 @@ class TestTraceWritesAllOrNothing:
         assert bucket_mgr._find_bucket_file(old) == path
         with open(path, "rb") as f:
             assert f.read() == before
+
+    @pytest.mark.asyncio
+    async def test_a_wrong_citation_is_listed_and_the_rest_is_kept(self, bucket_mgr):
+        old, new = await self._pair(bucket_mgr)
+        out = await trace_core(old, meaning_append="这句", cited=f"{new},编号错了")
+        note = next(x for x in out.splitlines() if "引用没记上" in x)
+        assert "编号错了" in note and new not in note and f"cited={new}" in out
+        assert (await bucket_mgr.get(old))["metadata"]["meaning"][-1] == "这句"
+        out = await trace_core(old, cited="编号错了")
+        assert "没有成功记录" in out and "编号错了" in out
+        assert "没记上" not in await trace_core(old, meaning_append="又一句", cited=new)
 
     @pytest.mark.asyncio
     async def test_full_meaning_list_refuses_instead_of_dropping_the_new_one(self, bucket_mgr):

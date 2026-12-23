@@ -20,7 +20,8 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from . import _shared as sh
-from tools._common import check_content_size, check_metadata_size
+from tools._common import check_metadata_size, max_bucket_bytes
+from tools._fits import is_real_date
 from tools.plan.lock import (
     author_side,
     letter_lock_state,
@@ -39,6 +40,38 @@ try:
     from visit_clock import is_her_signature  # type: ignore
 except ImportError:  # pragma: no cover
     from ..visit_clock import is_her_signature  # type: ignore
+
+
+_FIELD_LABELS = {"title": "标题", "user_name": "署名", "author": "身份", "ai_name": "AI 名称"}
+_TEXT_MAX = 120
+
+
+def _misfits(body: dict) -> dict[str, str]:
+    """她这次填的哪几格存不全：{格子: 说给她听的话}。网页把每句写在那一格旁边。"""
+    out: dict[str, str] = {}
+    for key, label in _FIELD_LABELS.items():
+        size = len((body.get(key) or "").strip())
+        if size > _TEXT_MAX:
+            out[key] = f"{label}太长了：现在 {size} 字，最多 {_TEXT_MAX} 字，多了 {size - _TEXT_MAX} 字。"
+    date = (body.get("date") or "").strip()
+    if date and not is_real_date(date):
+        out["date"] = "日期要写成 2026-12-23 这样的真日期；别的说法可以写在正文里。"
+    if "content" in body:
+        content = (body["content"] or "").strip()
+        size, cap = len(content.encode("utf-8")), max_bucket_bytes()
+        if not content:
+            out["content"] = "正文不能是空的。"
+        elif 0 < cap < size:
+            out["content"] = (
+                f"正文太长了：现在 {size / 1024:.1f} KB，最多 {cap / 1024:.0f} KB（大约 {cap // 3} 个汉字），"
+                f"多了 {(size - cap) / 1024:.1f} KB。"
+            )
+    return out
+
+
+def _refused(fields: dict[str, str]) -> Response:
+    from starlette.responses import JSONResponse
+    return JSONResponse({"error": " ".join(fields.values()), "fields": fields}, status_code=400)
 
 
 def _normalize_author(raw: str) -> str:
@@ -120,11 +153,9 @@ def register(mcp) -> None:
         content = (body.get("content") or "").strip()
         if not raw_author:
             return JSONResponse({"error": "author required"}, status_code=400)
-        if not content:
-            return JSONResponse({"error": "content required"}, status_code=400)
-        size_err = check_content_size(content)
-        if size_err:
-            return JSONResponse({"error": size_err}, status_code=400)
+        misfits = _misfits({**body, "content": content})
+        if misfits:
+            return _refused(misfits)
         metadata_err = check_metadata_size(
             author=raw_author,
             user_name=body.get("user_name", ""),
@@ -144,13 +175,13 @@ def register(mcp) -> None:
         else:
             author = raw_author
         user_name = (body.get("user_name") or "").strip()
-        title = (body.get("title") or "").strip()[:120]
+        title = (body.get("title") or "").strip()
         date = (body.get("date") or "").strip()
         try:
             lock_type = normalize_lock_type(body.get("lock_type", "none"))
             unlock_date = normalize_unlock_date(lock_type, body.get("unlock_date", ""))
         except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return _refused({"unlock_date": str(exc)})
         # 锁属于写信的一方。Dashboard 的调用者是人，所以署名成 AI 的代存信不能上锁。
         if lock_type != "none" and author_side(raw_author, ai_name=ai) == "ai":
             return JSONResponse({
@@ -181,8 +212,8 @@ def register(mcp) -> None:
                 unlock_date=unlock_date,
                 locked_by="human",
                 writer_name=writer_name,
+                lifecycle=extra,
             )
-            await sh.bucket_mgr.update(bid, **extra)
             # 衰减修订 v1:她在后台署自己名写的信 = 来过。只认这个入口,住户用工具代存的不算。
             if is_her_signature(raw_author):
                 clock = getattr(sh.bucket_mgr, "visit_clock", None)
@@ -248,14 +279,14 @@ def register(mcp) -> None:
                 for key in content_fields
             ):
                 return JSONResponse({"error": "letter fields must be strings"}, status_code=400)
+            misfits = _misfits(body)
+            if misfits:
+                return _refused(misfits)
             updates: dict = {}
-            if "content" in body and body["content"].strip():
-                size_err = check_content_size(body["content"])
-                if size_err:
-                    return JSONResponse({"error": size_err}, status_code=400)
+            if "content" in body:
                 updates["content"] = body["content"].strip()
             if "title" in body:
-                updates["title"] = body["title"].strip()[:120]
+                updates["title"] = body["title"].strip()
             if "author" in body:
                 a = _normalize_author(body["author"])
                 if a:

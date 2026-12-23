@@ -1367,8 +1367,10 @@
   .album-drop img { max-height:220px; max-width:100%; object-fit:contain; display:block; }
   .album-drop input[type=file] { position:absolute; inset:0; opacity:0; cursor:pointer; }
   .album-add-sheet label { display:block; font-size:10px; letter-spacing:.14em; color:var(--text-dim); margin:10px 0 4px; }
-  .album-add-sheet input[type=text], .album-add-sheet textarea { width:100%; box-sizing:border-box; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:8px 10px; border-radius:2px; font-family:inherit; font-size:13px; line-height:1.6; box-shadow:inset 2px 2px 4px var(--shadow-dark-subtle), inset -2px -2px 4px var(--shadow-light); }
+  .album-add-sheet input[type=text], .album-add-sheet input[type=date], .album-add-sheet textarea { width:100%; box-sizing:border-box; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:8px 10px; border-radius:2px; font-family:inherit; font-size:13px; line-height:1.6; box-shadow:inset 2px 2px 4px var(--shadow-dark-subtle), inset -2px -2px 4px var(--shadow-light); }
   .album-add-sheet textarea { min-height:90px; resize:vertical; }
+  /* 被拦下时写在那一格旁边的话 */
+  .field-note { color:var(--negative); font-size:12px; line-height:1.6; margin:4px 0 8px; }
   .album-add-foot { display:flex; align-items:center; gap:12px; margin-top:16px; }
   .album-add-foot .album-status { font-size:12px; color:var(--text-dim); flex:1; }
   .bucket-media-strip { display:flex; flex-wrap:wrap; gap:10px; margin:8px 0 16px; }
@@ -2312,6 +2314,24 @@
   </div>
 </div>
 
+<!-- 改信。点外面不关:免得手滑把打好的字关没 -->
+<div class="album-lightbox" id="letter-edit-modal">
+  <div class="album-add-sheet" role="dialog" aria-modal="true" style="max-width:720px;">
+    <button type="button" class="album-close" onclick="closeLetterEdit()" title="关闭">×</button>
+    <h3>改这封信 <span class="en">Edit Letter</span></h3>
+    <label>标题 <span class="en">Title</span></label>
+    <input type="text" id="letter-edit-title" />
+    <label>日期 <span class="en">Date</span></label>
+    <input type="date" id="letter-edit-date" />
+    <label>正文 <span class="en">Body</span></label>
+    <textarea id="letter-edit-content" style="min-height:280px;"></textarea>
+    <div class="album-add-foot">
+      <span class="album-status" id="letter-edit-status"></span>
+      <button class="btn-primary" onclick="saveLetterEdit()" style="padding:0 16px;height:36px;"> 保存 Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- ====== A-1 相册 tab(追加 2 重做):进来就是相册。顶栏只有张数 / 放大镜 / "+";表单在弹层里 ====== -->
 <div class="content" id="album-view" style="display:none">
   <div style="max-width:1100px;margin:0 auto;padding:4px 0 24px;">
@@ -2350,7 +2370,7 @@
       <input type="file" id="album-file" accept="image/jpeg,image/png,image/webp,image/gif" onchange="previewAlbumFile()" />
     </div>
     <label>标题 <span class="en">Title</span></label>
-    <input type="text" id="album-title" maxlength="120" placeholder="一行短标题（可选，空则用时间）" />
+    <input type="text" id="album-title" placeholder="一行短标题（可选，空则用时间）" />
     <label>标签 <span class="en">Tags</span></label>
     <input type="text" id="album-tags" placeholder="逗号分隔（可选）" />
     <label>说明 <span class="en">Note</span></label>
@@ -9047,6 +9067,36 @@ function syncDateLabel() {
   if (inp && lbl) lbl.textContent = inp.value || '请选择日期 / Pick a date';
 }
 
+// 写信、改信、存图共用:存成了返回结果;没存成返回 null,把原因写在那一格旁边,她打的字一个都不动。
+function noteField(id, text) {
+  const input = document.getElementById(id);
+  const note = document.createElement('div');
+  note.className = 'field-note';
+  note.textContent = text;
+  (input.closest('.config-row') || input).insertAdjacentElement('afterend', note);
+  input.addEventListener('input', () => note.remove(), { once: true });
+}
+
+async function submitForm(url, options, inputs, status) {
+  const box = status.closest('.config-section, .album-add-sheet, .album-side');
+  box.querySelectorAll('.field-note').forEach(n => n.remove());
+  const say = text => { status.style.color = 'var(--negative)'; status.textContent = text; return null; };
+  status.style.color = 'var(--text-dim)';
+  status.textContent = '提交中…';
+  let r;
+  try { r = await fetch(url, options); }
+  catch (e) { return say('网络没连上，没存成。你写的都还在，等一下再点一次。'); }
+  const d = await r.json().catch(() => ({}));
+  if (r.ok && !d.error) { status.textContent = ''; return d; }
+  if (r.status === 401) return say('登录过期了，没存成。你写的都还在：另开一个页面登录，再回来点一次。');
+  if (r.status === 413) return say('图片太大，没存成（最多 10MB）。你写的都还在。');
+  const others = [];
+  const fields = Object.entries(d.fields || {});
+  fields.forEach(([key, text]) => inputs[key] ? noteField(inputs[key], text) : others.push(text));
+  if (fields.length) return say('没存成，' + (others.join(' ') || '看红字那一格') + '。你写的都还在。');
+  return say(r.status < 500 && d.error ? '没存成：' + d.error : '服务器出了点问题，没存成。你写的都还在，等一下再点一次。');
+}
+
 async function sendLetter() {
   const status = document.getElementById('letter-status');
   status.style.color = 'var(--text-dim)';
@@ -9072,56 +9122,72 @@ async function sendLetter() {
     status.style.color = 'var(--negative)'; status.textContent = '内容为空';
     return;
   }
-  try {
-    const r = await fetch(BASE + '/api/letter', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(body),
-    });
-    const d = await r.json();
-    if (d.ok) {
-      status.style.color = 'var(--accent)';
-      status.innerHTML = _SV.ok + ' 已寄出 · ' + esc(d.id) + (d.lock_type && d.lock_type !== 'none' ? ' 🔒' : '');
-      document.getElementById('letter-content').value = '';
-      document.getElementById('letter-title').value = '';
-      document.getElementById('letter-lock-type').value = 'none';
-      document.getElementById('letter-unlock-date').value = '';
-      toggleLetterUnlockInput();
-      loadLetters();
-    } else {
-      status.style.color = 'var(--negative)';
-      status.innerHTML = _SV.err + ' ' + esc(d.error || '失败');
-    }
-  } catch (e) {
-    status.style.color = 'var(--negative)';
-    status.innerHTML = _SV.err + ' ' + esc(e.message);
-  }
+  const d = await submitForm(BASE + '/api/letter', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body),
+  }, {
+    user_name: 'letter-username', title: 'letter-title', date: 'letter-date',
+    unlock_date: 'letter-unlock-date', content: 'letter-content',
+  }, status);
+  if (!d) return;
+  status.style.color = 'var(--accent)';
+  status.innerHTML = _SV.ok + ' 已寄出 · ' + esc(d.id) + (d.lock_type && d.lock_type !== 'none' ? ' 🔒' : '');
+  document.getElementById('letter-content').value = '';
+  document.getElementById('letter-title').value = '';
+  document.getElementById('letter-lock-type').value = 'none';
+  document.getElementById('letter-unlock-date').value = '';
+  toggleLetterUnlockInput();
+  loadLetters();
 }
 
-async function editLetter(id) {
+const _LETTER_EDIT = { title: 'letter-edit-title', date: 'letter-edit-date', content: 'letter-edit-content' };
+let _letterEdit = null;   // { id, before }：打开时三格的样子，只提交动过的
+
+function _letterEditNow() {
+  return Object.fromEntries(Object.entries(_LETTER_EDIT).map(([k, id]) => [k, document.getElementById(id).value]));
+}
+
+function editLetter(id) {
   const l = _lettersCache.find(x => x.id === id);
   if (!l) { alert('未找到该信件 / Letter not found'); return; }
   if (l.locked) { alert('这封信还没向你开放 / Letter not yet unlocked'); return; }
-  const newTitle = prompt('标题（留空则不改）：', l.title || '');
-  if (newTitle === null) return;
-  const newDate = prompt('日期 YYYY-MM-DD（留空则不改）：', l.date || '');
-  if (newDate === null) return;
-  const newContent = prompt('内容（留空则不改）：', l.content || '');
-  if (newContent === null) return;
-  const body = {};
-  if (newTitle !== (l.title || '') && newTitle !== '') body.title = newTitle;
-  if (newDate !== (l.date || '') && newDate !== '') body.date = newDate;
-  if (newContent !== (l.content || '') && newContent.trim() !== '') body.content = newContent;
-  if (!Object.keys(body).length) { alert('未做任何修改 / No changes made'); return; }
-  if (!confirm('确认保存修改？ / Save changes?')) return;
-  try {
-    const r = await fetch(BASE + '/api/letter/' + encodeURIComponent(id), {
-      method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(body),
-    });
-    const d = await r.json();
-    if (d.ok) { alert('已更新 / Updated'); loadLetters(); }
-    else { alert(d.error || '更新失败'); }
-  } catch (e) { alert(e.message); }
+  const modal = document.getElementById('letter-edit-modal');
+  modal.querySelectorAll('.field-note').forEach(n => n.remove());
+  document.getElementById('letter-edit-status').textContent = '';
+  document.getElementById(_LETTER_EDIT.title).value = l.title || '';
+  document.getElementById(_LETTER_EDIT.date).value = (l.date || '').slice(0, 10);
+  document.getElementById(_LETTER_EDIT.content).value = l.content || '';
+  _letterEdit = { id, before: _letterEditNow() };
+  modal.classList.add('open');
+}
+
+function closeLetterEdit() {
+  const now = _letterEditNow();
+  const dirty = _letterEdit && Object.keys(now).some(k => now[k] !== _letterEdit.before[k]);
+  if (dirty && !confirm('改了的还没保存，关掉就没了。确定关？')) return;
+  document.getElementById('letter-edit-modal').classList.remove('open');
+  _letterEdit = null;
+}
+
+async function saveLetterEdit() {
+  const status = document.getElementById('letter-edit-status');
+  const now = _letterEditNow();
+  const body = Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== _letterEdit.before[k]));
+  // 日期只填了一半时浏览器给的是空值，别当成"清空日期"
+  if (document.getElementById(_LETTER_EDIT.date).validity.badInput) {
+    document.querySelectorAll('#letter-edit-modal .field-note').forEach(n => n.remove());
+    noteField(_LETTER_EDIT.date, '日期没填完整。');
+    return;
+  }
+  if (!Object.keys(body).length) { status.style.color = 'var(--text-dim)'; status.textContent = '没有改动。'; return; }
+  const d = await submitForm(BASE + '/api/letter/' + encodeURIComponent(_letterEdit.id), {
+    method: 'PATCH', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body),
+  }, _LETTER_EDIT, status);
+  if (!d) return;
+  document.getElementById('letter-edit-modal').classList.remove('open');
+  _letterEdit = null;
+  loadLetters();
 }
 
 async function deleteLetter(id) {
@@ -9304,28 +9370,23 @@ async function uploadAlbum() {
   const tags = document.getElementById('album-tags').value.trim();
   if (!file && !title && !note) { status.textContent = '没有图也没有字。'; return; }
   if (file && file.size > 10 * 1024 * 1024) { status.textContent = '超过 10MB。'; return; }
-  status.textContent = '存入中…';
-  try {
-    let r;
-    if (file) {
-      const fd = new FormData();
-      fd.append('file', file, file.name);
-      fd.append('title', title); fd.append('note', note); fd.append('tags', tags);
-      r = await fetch(BASE + '/api/album', { method: 'POST', body: fd });
-    } else {
-      r = await fetch(BASE + '/api/album', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, note, tags }) });
-    }
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || r.status);
-    _resetAlbumAddForm();
-    closeAlbumAdd();
-    if (d.entry && d.entry.duplicate) alert('这张已经在相册里了（' + d.entry.id + '）。');
-    // 正序排：新存的在最后一页
-    _albumPage = 9999;
-    loadAlbum();
-  } catch (e) {
-    status.textContent = '没存成：' + (e.message || e);
+  let options;
+  if (file) {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    fd.append('title', title); fd.append('note', note); fd.append('tags', tags);
+    options = { method: 'POST', body: fd };
+  } else {
+    options = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, note, tags }) };
   }
+  const d = await submitForm(BASE + '/api/album', options, { title: 'album-title', note: 'album-note', tags: 'album-tags' }, status);
+  if (!d) return;
+  _resetAlbumAddForm();
+  closeAlbumAdd();
+  if (d.entry && d.entry.duplicate) alert('这张已经在相册里了（' + d.entry.id + '）。');
+  // 正序排：新存的在最后一页
+  _albumPage = 9999;
+  loadAlbum();
 }
 
 // ---- 大图层 ----
@@ -9361,11 +9422,12 @@ function renderAlbumLightbox(e, nav) {
   side.innerHTML = `
     <div class="album-when">${esc(albumWhen(e))}${e.taken_at && e.taken_at.slice(0,10) !== (e.added_at||'').slice(0,10) ? ' · 存于 ' + esc((e.added_at||'').slice(0,10)) : ''} · ${who}</div>
     <h3 id="album-lb-title-view">${esc(albumTitle(e))}</h3>
-    <div><label>标题</label><input type="text" id="album-lb-title" maxlength="120" value="${escAttr(e.title || '')}" placeholder="空则用时间" /></div>
+    <div><label>标题</label><input type="text" id="album-lb-title" value="${escAttr(e.title || '')}" placeholder="空则用时间" /></div>
     <div><label>说明</label><textarea id="album-lb-note" placeholder="…">${esc(e.note || '')}</textarea></div>
     <div><label>标签</label><input type="text" id="album-lb-tags" value="${escAttr((e.tags || []).join(', '))}" placeholder="逗号分隔" /></div>
     ${linked ? `<div><label>关联桶</label><div>${linked}</div></div>` : ''}
     ${e.has_image ? `<div style="font-size:11px;color:var(--text-dim);">${e.width}×${e.height} · ${Math.round((e.bytes || 0) / 1024)}KB · <a href="${BASE}${escAttr(e.file_url)}" target="_blank" rel="noopener" style="color:var(--text-dim);">原图</a> · ${esc(e.id)}</div>` : `<div style="font-size:11px;color:var(--text-dim);">${esc(e.id)}</div>`}
+    <div class="album-status" id="album-lb-status" style="font-size:12px;"></div>
     <div class="album-actions">
       <button type="button" onclick="saveAlbumEdit('${escAttr(e.id)}')"><i data-lucide="check" style="width:13px;height:13px;"></i> 保存</button>
       <button type="button" style="color:var(--accent);" onclick="deleteAlbumEntry('${escAttr(e.id)}')"><i data-lucide="trash-2" style="width:13px;height:13px;"></i> 删除</button>
@@ -9402,15 +9464,15 @@ async function saveAlbumEdit(id) {
     note: document.getElementById('album-lb-note').value,
     tags: document.getElementById('album-lb-tags').value,
   };
-  try {
-    const r = await fetch(BASE + '/api/album/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || r.status);
-    const i = _albumData.items.findIndex(x => x.id === id);
-    if (i >= 0) _albumData.items[i] = d.entry;
-    document.getElementById('album-lb-title-view').textContent = albumTitle(d.entry);
-    if (i >= 0) loadAlbum();
-  } catch (e) { alert('没保存成：' + (e.message || e)); }
+  const d = await submitForm(BASE + '/api/album/' + encodeURIComponent(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }, { title: 'album-lb-title', note: 'album-lb-note', tags: 'album-lb-tags' }, document.getElementById('album-lb-status'));
+  if (!d) return;
+  document.getElementById('album-lb-status').textContent = '存好了。';
+  const i = _albumData.items.findIndex(x => x.id === id);
+  if (i >= 0) _albumData.items[i] = d.entry;
+  document.getElementById('album-lb-title-view').textContent = albumTitle(d.entry);
+  if (i >= 0) loadAlbum();
 }
 
 async function deleteAlbumEntry(id) {
