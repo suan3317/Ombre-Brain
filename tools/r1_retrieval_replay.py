@@ -17,10 +17,7 @@ import yaml
 from utils import parse_iso_datetime
 from bucket_manager import BucketManager
 from embedding_engine import EmbeddingEngine
-from tools.breath.search import _enforce_band_order,_can_surface_search,_can_drift
-from decay_engine import DecayEngine
-from tools.breath._verbatim import render_stored_bucket
-import random
+from tools.breath.search import _enforce_band_order,_can_surface_search
 DAYS=json.loads(DAYS_JSON); now=datetime.now()
 sd=lambda t:(t-timedelta(hours=7)).date()
 def vis(h,k,x):
@@ -88,19 +85,9 @@ async def go(h,qs,label):
               'shown':dict(changed=sum(f('shown')),slots=sum(len(o['base']['shown']) for _,o in ok),q_changed=sum(x>0 for x in f('shown'))),
               'lost':len(lost),'lost_in_top10':sum(x[2] is not None for x in lost),'lost_q':len({x[0] for x in lost}),'lost_list':lost[:40],'gain':gain,'gain_rk':sorted(o['rk'].get(x,99) for _,o in ok for x in o[k]['all']-o['base']['all']),'hits0':sum(not o[k]['all'] for _,o in ok),'lt3':sum(len(o[k]['all'])<3 for _,o in ok)}
     hits=[len(o['base']['all']) for _,o in ok]
-    de=DecayEngine(cfg,bm);pool=[x for x in al if _can_drift(x,None,[]) and de.calculate_score(x['metadata'])<2.0]
-    info={x['id']:(vis(h,'A',parse_iso_datetime(x['metadata']['created'])),vis(h,'B',parse_iso_datetime(x['metadata']['created'])),render_stored_bucket(x,'[surface_type: random] [bucket_id:%s]'%x['id'])[1],bool(x['metadata'].get('superseded_by')),bool(x['metadata'].get('resolved'))) for x in pool}
-    dr=[]
-    for sd_ in range(200):
-        rn=random.Random(sd_);c=[];n=0
-        for _,o in ok:
-            if len(o['base']['all'])<3 and rn.random()<.4:
-                n+=1;c+=[x['id'] for x in rn.sample([x for x in pool if x['id'] not in o['base']['all']],rn.randint(1,3))]
-        dr.append((n,len(c),len(c)-len(set(c)),sum(info[i][2] for i in c),sum(info[i][0]>30 for i in c),sum(info[i][1]>30 for i in c),sum(info[i][3] for i in c),sum(info[i][4] for i in c)))
-    drift=dict(pool=len(pool),med=[(statistics.median(z),min(z),max(z)) for z in zip(*dr)],ids=[[i for i in info]] and None)
     # 排名里 time/touch 的实际高低
     ac=[min(float(x['metadata'].get('activation_count') or 0)/10,1) for x in al if x['metadata'].get('type')=='dynamic']
-    res[label]=dict(n=len(ok),src=dict(collections.Counter(w for w,_ in ok)),avail=len(Q[h]),semantic_ok=sem,errs=errs[:3],bm25=bm._bm25 is not None,hits_median=statistics.median(hits) if hits else None,hits_lt3=sum(x<3 for x in hits),hits0=sum(x==0 for x in hits),hits_total=sum(hits),drift=drift,touch_full=sum(x>=1 for x in ac),touch_zero=sum(x==0 for x in ac),dyn=len(ac),cmp=S)
+    res[label]=dict(n=len(ok),src=dict(collections.Counter(w for w,_ in ok)),avail=len(Q[h]),semantic_ok=sem,errs=errs[:3],bm25=bm._bm25 is not None,hits_median=statistics.median(hits) if hits else None,hits_lt3=sum(x<3 for x in hits),hits0=sum(x==0 for x in hits),hits_total=sum(hits),touch_full=sum(x>=1 for x in ac),touch_zero=sum(x==0 for x in ac),dyn=len(ac),cmp=S)
 async def main():
     await go('flint',Q['flint'][:30],'flint');await go('rio',Q['rio'][:30],'rio')
     await go('kieran',Q['kieran'][:30],'kieran');await go('kieran',Q['flint'][:30],'kieran_borrowed')

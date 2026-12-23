@@ -222,12 +222,17 @@ def test_clock_failure_never_breaks_her_message(api, clock):
 
 # ---------------------------------------------------------------- 不影响排序、不加工具
 
-def test_no_ranking_code_reads_the_clock_yet():
-    src = Path(vc.__file__).parent
-    users = {p.relative_to(src).as_posix() for p in src.rglob("*.py")
-             if "visit_clock" in p.read_text(encoding="utf-8")}
-    assert users == {"visit_clock.py", "bucket_manager.py", "web/visits.py", "web/files_api.py", "web/letters.py"}
-    assert (src / "bucket_manager.py").read_text(encoding="utf-8").count("self.visit_clock") == 1
+def test_undo_only_takes_back_manual_days(clock):
+    clock.record_days(["2026-12-01"], CONFIRMED, "room")
+    clock.record_days(["2026-12-02"], APPROX, "backfill")
+    clock.record_days(["2026-12-02", "2026-12-03"], MANUAL, "dashboard")  # 02 盖在近似上
+    assert clock.summary()["manual"] == ["2026-12-03", "2026-12-02"]
+    assert not clock.undo_manual("2026-12-01")   # 确证的撤不动
+    assert not clock.undo_manual("2026-12-05")   # 没有的
+    assert clock.undo_manual("2026-12-03") and clock.undo_manual("2026-12-02")
+    fresh = VisitClock(str(Path(clock.path).parent))
+    assert fresh.summary()["counts"] == {CONFIRMED: 1, APPROX: 1, MANUAL: 0}, "近似那行还得还回去"
+    assert not clock.undo_manual("2026-12-02")   # 还回去的近似也撤不动
 
 
 # ---------------------------------------------------------------- 回填

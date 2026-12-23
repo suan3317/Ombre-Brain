@@ -182,14 +182,7 @@ def load_config(config_path: Optional[str] = None) -> dict:
         },
         "decay": {
             "lambda": 0.05,
-            "threshold": 0.3,
-            "auto_archive_enabled": False,
-            "auto_resolve_enabled": False,
             "check_interval_hours": 24,
-            "emotion_weights": {
-                "base": 1.0,
-                "arousal_boost": 0.8,
-            },
         },
         "matching": {
             "fuzzy_threshold": 50,

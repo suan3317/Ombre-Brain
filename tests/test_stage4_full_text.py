@@ -5,20 +5,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools.breath import dispatch
 from tools.breath.surface import surface_default
-
-
-class DummyDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        if meta.get("pinned") or meta.get("protected") or meta.get("type") == "permanent":
-            return 999.0
-        return float(meta.get("importance") or 5)
 
 
 class NoopEmbedding:
@@ -31,7 +20,7 @@ class NoopEmbedding:
 def install_runtime(bucket_mgr):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = DummyDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = MagicMock()
     rt.embedding_engine = NoopEmbedding()
     rt.dream_engine = None
@@ -56,8 +45,8 @@ async def test_default_breath_max_results_is_10_not_20(bucket_mgr):
 
     result = await dispatch()
 
-    weight_lines = [ln for ln in result.splitlines() if ln.startswith("[权重:")]
-    assert len(weight_lines) <= 10
+    main = result.split("=== 翻到的旧页 ===")[0]
+    assert 0 < main.count("[bucket_id:") <= 10
 
 
 @pytest.mark.asyncio

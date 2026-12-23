@@ -12,7 +12,8 @@ tools/breath/search.py — 有 query 的检索模式
 - 向量通道阈值 sim>=0.65；domain/tags/type 过滤与关键词通道完全一致
 - 命中正文不经过 LLM 摘要、改写或压缩，直接返回当前存储的 content
 - 命中后调 touch()，但不修改本次返回的正文或元数据
-- 检索结果 < 3 时 40% 概率从低权重旧桶里随机漂出 1-3 条「忽然想起来」
+- 只返回搜到的：结果再少也不随机带别的
+- 已被取代的照样搜得到，抬头标出新桶的 id
 - 命中 0 条时回 webhook 报空，并给出可操作的引导文案
 
 不做什么（边界）：
@@ -26,11 +27,11 @@ tools/breath/search.py — 有 query 的检索模式
 """
 
 import asyncio
-import random
 
 from ombrebrain.policy.surfacing import SurfacePolicyVM
 from .. import _runtime as rt
-from utils import parse_bool, t as _t
+from surface_pool import superseded_tag
+from utils import t as _t
 from ._verbatim import render_stored_bucket, stored_data_notice
 from decay_engine import band_of
 
@@ -70,8 +71,7 @@ def _semantic_disabled_note() -> str:
 # 段(_wake_render.py)已立的"显式留痕"规则补上省略条数，不再是模糊的
 # "下一条"，全段自查后跟 feel.py/importance.py/surface.py 口径统一。
 def _budget_notice(remaining: int) -> str:
-    # remaining<=0：命中列表本身已经全部渲染完，是随机"忽然想起来"分支
-    # 另外撞了预算(边界情况，说不清切确条数)，不硬凑数字，给通用措辞。
+    # remaining<=0：按 id 直取的那一条自己就放不下，不硬凑数字，给通用措辞。
     if remaining > 0:
         return _t(
             f"[token 预算不足：还有 {remaining} 条命中的记忆未返回"
@@ -95,23 +95,6 @@ def _bucket_has_tags(meta: dict, tag_filter: list) -> bool:
 
 def _can_surface_search(bucket: dict) -> bool:
     return _SURFACE_POLICY.evaluate_bucket(bucket, mode="search").allowed
-
-
-def _can_drift(bucket: dict, domain_filter: list | None, tag_filter: list) -> bool:
-    """随机带出来的那几条够不够格：它们不是搜到的，是自己冒出来的，所以守
-    默认浮现的规则（dont_surface / anchor / 私有类型不冒），再排掉 seed；
-    本次检索带的 domain / tags 过滤同样要守。resolved 不挡——"忽然想起来"
-    本来就是给已放下的留的口子。"""
-    meta = bucket["metadata"]
-    if not _SURFACE_POLICY.evaluate_bucket(bucket, mode="spontaneous").allowed:
-        return False
-    if parse_bool(meta.get("seed"), default=False):
-        return False
-    if domain_filter:
-        wanted = {d.lower() for d in domain_filter}
-        if not wanted & {str(d).lower() for d in meta.get("domain") or []}:
-            return False
-    return _bucket_has_tags(meta, tag_filter)
 
 
 async def _record_semantic_recall_streaks(bucket_ids: list) -> None:
@@ -183,7 +166,7 @@ async def surface_search(
         ):
             rendered, entry_tokens = render_stored_bucket(
                 exact_bucket,
-                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]",
+                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]{superseded_tag(exact_bucket)}",
             )
             if entry_tokens > max_tokens:
                 return _budget_notice(0)
@@ -243,7 +226,7 @@ async def surface_search(
             header = f"[{_t('语义关联', 'semantic match')}] [bucket_id:{bucket_id}]"
         else:
             header = f"[bucket_id:{bucket_id}]"
-        rendered, entry_tokens = render_stored_bucket(bucket, header)
+        rendered, entry_tokens = render_stored_bucket(bucket, header + superseded_tag(bucket))
         if token_used + entry_tokens > max_tokens:
             budget_blocked = True
             budget_blocked_count = len(matches) - i
@@ -265,41 +248,6 @@ async def surface_search(
     if semantic_recall_ids:
         asyncio.create_task(_record_semantic_recall_streaks(semantic_recall_ids))
 
-    # --- 检索结果 < 3 时 40% 概率随机浮现 ---
-    if not budget_blocked and len(matches) < min(3, max_results) and random.random() < 0.4:
-        try:
-            all_buckets = await rt.bucket_mgr.list_all(include_archive=False)
-            matched_ids = {b["id"] for b in matches}
-            low_weight = [
-                b for b in all_buckets
-                if b["id"] not in matched_ids
-                and _can_drift(b, domain_filter, tag_filter)
-                and rt.decay_engine.calculate_score(b["metadata"]) < 2.0
-            ]
-            if low_weight:
-                remaining_slots = max(0, max_results - len(matches))
-                drifted = random.sample(
-                    low_weight,
-                    min(random.randint(1, 3), len(low_weight), remaining_slots),
-                )
-                drift_results = []
-                for b in drifted:
-                    rendered, entry_tokens = render_stored_bucket(
-                        b,
-                        f"[surface_type: random] [bucket_id:{b['id']}]",
-                    )
-                    if token_used + entry_tokens > max_tokens:
-                        budget_blocked = True
-                        break
-                    drift_results.append(rendered)
-                    token_used += entry_tokens
-                if drift_results:
-                    results.append(
-                        _t("--- 忽然想起来 ---", "--- Sudden recall ---") + "\n" + "\n---\n".join(drift_results)
-                    )
-        except Exception as e:
-            rt.logger.warning(f"Random surfacing failed / 随机浮现失败: {e}")
-
     if not results:
         if budget_blocked:
             notice = _budget_notice(budget_blocked_count)
@@ -308,9 +256,9 @@ async def surface_search(
             await rt.fire_webhook("breath", {"mode": "empty", "matches": 0})
         empty_text = _t(
             f"没有匹配到「{query}」相关的记忆。\n"
-            "可以换个关键词试试，或用 breath() 看当下权重池；feel 用 breath_advanced(domain=\"feel\")，信件用 letter_read。",
+            "可以换个关键词试试，或用 breath() 看看现在浮上来的；feel 用 breath_advanced(domain=\"feel\")，信件用 letter_read。",
             f"No memories matched \"{query}\".\n"
-            "Try a different keyword, or use breath() to see the current weighted pool; "
+            "Try a different keyword, or use breath() to see what is surfacing now; "
             "feel uses breath_advanced(domain=\"feel\"), letters use letter_read.",
         )
         return f"{semantic_notice}\n{empty_text}" if semantic_notice else empty_text

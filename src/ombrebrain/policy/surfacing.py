@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from typing import Iterable, Mapping, Any
 
@@ -73,6 +74,8 @@ class SurfacePolicyVM:
                 reasons.append("anchor")
             if bucket_type in self.private_types:
                 reasons.append("private_type")
+            if superseded_by(metadata):
+                reasons.append("superseded")
         elif normalized_mode == SurfaceMode.IMPORTANCE:
             if _truthy(metadata.get("dont_surface")):
                 reasons.append("dont_surface")
@@ -92,6 +95,24 @@ class SurfacePolicyVM:
         mode: str | SurfaceMode,
     ) -> list[Mapping[str, Any]]:
         return [bucket for bucket in buckets if self.evaluate_bucket(bucket, mode).allowed]
+
+
+def superseded_by(metadata: Mapping[str, Any]) -> str:
+    """Replacement bucket id once a supersede mark is in effect, else "".
+
+    No effective date (or an unreadable one) counts as already in effect; a
+    future date does not count yet. Dates without a timezone are local time,
+    like every other timestamp stored on a bucket.
+    """
+    target = str(metadata.get("superseded_by") or "").strip()
+    raw = str(metadata.get("supersede_effective_at") or "").strip()
+    if not target or not raw:
+        return target
+    try:
+        effective = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return target
+    return target if effective <= datetime.now(effective.tzinfo) else ""
 
 
 def _coerce_mode(mode: str | SurfaceMode) -> SurfaceMode:

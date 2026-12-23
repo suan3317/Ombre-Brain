@@ -19,6 +19,8 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from memory_messages import resolved_hint
+from surface_pool import describe, in_pool, last_strong_or_created
+from visit_clock import VisitClockError
 from . import _shared as sh
 
 logger = sh.logger
@@ -102,6 +104,15 @@ async def rename_human_in_buckets(old: str, new: str) -> dict:
     return {"buckets_changed": changed, "replacements": total}
 
 
+def _ranked_or_empty(buckets: list) -> list:
+    """日子表读不出来时没有名次，后台照样能打开。"""
+    try:
+        return sh.decay_engine.band_ranked(buckets)
+    except VisitClockError as e:
+        logger.error(f"visit clock unreadable, dashboard without ranks: {e}")
+        return []
+
+
 def register(mcp) -> None:
 
     @mcp.custom_route("/api/buckets", methods=["GET"])
@@ -113,8 +124,19 @@ def register(mcp) -> None:
             return err
         try:
             all_buckets = await sh.bucket_mgr.list_all(include_archive=True)
+            # 有名次的（浮现池里的）按名次排前面，其余按重要度、再按上次强信号或创建日
+            ranked = _ranked_or_empty([b for b in all_buckets if in_pool(b)])
+            ranked_ids = {b["id"] for b in ranked}
+            rest = sorted(
+                (b for b in all_buckets if b["id"] not in ranked_ids),
+                key=lambda b: (
+                    int(b.get("metadata", {}).get("importance") or 0),
+                    last_strong_or_created(b.get("metadata", {})),
+                ),
+                reverse=True,
+            )
             result = []
-            for b in all_buckets:
+            for b in ranked + rest:
                 meta = b.get("metadata", {})
                 if meta.get("deleted_at"):
                     continue
@@ -134,7 +156,7 @@ def register(mcp) -> None:
                     "created": meta.get("created", ""),
                     "last_active": meta.get("last_active", ""),
                     "activation_count": meta.get("activation_count", 0),
-                    "score": sh.decay_engine.calculate_score(meta),
+                    **describe(b, sh.bucket_mgr.surface_state),
                     "content_preview": strip_wikilinks(b.get("content", ""))[:200],
                     # iter 1.8 新增字段（后台老桶读出默认值）
                     "why_remembered": meta.get("why_remembered", ""),
@@ -148,7 +170,6 @@ def register(mcp) -> None:
                         and meta["provenance"].get("erasable") is True
                     ),
                 })
-            result.sort(key=lambda x: x["score"], reverse=True)
             return JSONResponse(result)
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=500)
@@ -179,11 +200,16 @@ def register(mcp) -> None:
             derived_stale = await sh.bucket_mgr.get_derived_stale(bucket_id)
         except Exception as e:
             logger.warning(f"derived_freshness lookup failed / 陈旧标记查询失败: {e}")
+        # 名次要放在整个浮现池里才有意义，所以这里把池子排一遍
+        pool = _ranked_or_empty([
+            b for b in await sh.bucket_mgr.list_all(include_archive=False) if in_pool(b)
+        ])
+        placed = next((b for b in pool if b["id"] == bucket["id"]), bucket)
         return JSONResponse({
             "id": bucket["id"],
             "metadata": meta,
             "content": strip_wikilinks(bucket.get("content", "")),
-            "score": sh.decay_engine.calculate_score(meta),
+            "standing": describe(placed, sh.bucket_mgr.surface_state),
             "triggered_feels": triggered_feels,  # iter 1.9 D
             "derived_stale": derived_stale,  # v3 Commit D
         })
@@ -407,81 +433,6 @@ def register(mcp) -> None:
         status = 200 if deleted and not errors else (403 if refused and not deleted else 400)
         return JSONResponse({"ok": bool(deleted) and not errors, "deleted": deleted,
                              "refused": refused, "errors": errors}, status_code=status)
-
-
-    # ---- iter 1.9 B: dashboard 调 sampling 配置 / sampling control ----
-    # GET 返回当前 surfacing.sampling；POST 接收新值并热更新内存里的 config。
-    # 这里只改运行时 config，不写回 yaml—— yaml 持久化交给 1.6 已有的设置面板机制（如开发者愿意手 sync）。
-    @mcp.custom_route("/api/settings/sampling", methods=["GET", "POST"])
-    async def api_settings_sampling(request: Request) -> Response:
-        """Get / hot-update breath weighted sampling settings (iter 1.9 §B)."""
-        from starlette.responses import JSONResponse
-        err = sh._require_auth(request)
-        if err:
-            return err
-        surfacing = sh.config.setdefault("surfacing", {})
-        sampling = surfacing.setdefault("sampling", {})
-        if request.method == "GET":
-            return JSONResponse({
-                "enabled": parse_bool(sampling.get("enabled", False), default=False),
-                "top_k": int(sampling.get("top_k") or 5),
-                "sample_k": int(sampling.get("sample_k") or 2),
-                "temperature": float(sampling.get("temperature") or 0.7),
-            })
-        try:
-            body = await sh._read_json_object(request)
-        except Exception:
-            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
-        # Validate ranges; reject silently-corrupt inputs at the boundary
-        try:
-            if "enabled" in body:
-                sampling["enabled"] = parse_bool(body["enabled"])
-            if "top_k" in body:
-                tk = int(body["top_k"])
-                if not (1 <= tk <= 50):
-                    return JSONResponse({"error": "top_k must be in [1,50]"}, status_code=400)
-                sampling["top_k"] = tk
-            if "sample_k" in body:
-                sk = int(body["sample_k"])
-                if not (1 <= sk <= 20):
-                    return JSONResponse({"error": "sample_k must be in [1,20]"}, status_code=400)
-                sampling["sample_k"] = sk
-            if "temperature" in body:
-                t = float(body["temperature"])
-                if not (0.1 <= t <= 5.0):
-                    return JSONResponse({"error": "temperature must be in [0.1,5.0]"}, status_code=400)
-                sampling["temperature"] = t
-        except (ValueError, TypeError) as e:
-            return JSONResponse({"error": f"invalid field type: {e}"}, status_code=400)
-
-        # --- 写回 config.yaml（iter 2.0 §10 U-03 修复：重启后设置不丢失）---
-        try:
-            from utils import config_file_path
-            _cfg_path = config_file_path()
-            _disk: dict[str, object] = {}
-            if os.path.exists(_cfg_path):
-                with open(_cfg_path, "r", encoding="utf-8") as _f:
-                    _disk = yaml.safe_load(_f) or {}
-            _disk_sf = _disk.setdefault("surfacing", {})
-            if not isinstance(_disk_sf, dict):
-                _disk_sf = {}
-                _disk["surfacing"] = _disk_sf
-            _disk_samp = _disk_sf.setdefault("sampling", {})
-            if not isinstance(_disk_samp, dict):
-                _disk_samp = {}
-                _disk_sf["sampling"] = _disk_samp
-            _disk_samp.update({
-                "enabled": sampling.get("enabled", False),
-                "top_k": sampling.get("top_k", 5),
-                "sample_k": sampling.get("sample_k", 2),
-                "temperature": sampling.get("temperature", 0.7),
-            })
-            with open(_cfg_path, "w", encoding="utf-8") as _f:
-                yaml.dump(_disk, _f, default_flow_style=False, allow_unicode=True)
-        except Exception as _e:
-            logger.warning(f"sampling persist failed: {_e}")  # 不阻断热更新响应
-
-        return JSONResponse({"ok": True, **sampling})
 
 
     # ---- iter 2.0: /api/settings/human — 读写通知称呼（human 宏）----

@@ -41,7 +41,7 @@
 
 三个入口共用同一套内部逻辑，只是暴露的参数不同——`breath()` 故意做成 0 参数，是因为 claude.ai 按需加载工具时会跳过参数复杂的工具，塞太多参数会导致它常年加载不上、记忆没法自动浮现。
 
-- **`breath()`** — 无参 → 让权重最高的未解决事自然浮上来。**对话开始第一件事，没有例外**。
+- **`breath()`** — 无参 → 没放下的记忆按席位自然浮上来，再翻出至多 2 条旧的。**对话开始第一件事，没有例外**。
 - **`breath_search(query, domain="", max_results=0)`** — 按关键词/语义主动找：
   - `breath_search(query="她最近的工作状态")` → 混合检索。语义可用时与关键词/BM25 融合；不可用时会明确提示并继续关键词检索。
   - `breath_search(query="完整 bucket_id")` → 按 ID 直读单个桶的完整原始 content，跳过向量、摘要和改写；在 `trace(content=...)` 前先这样读取，避免拿摘要覆盖原文。
@@ -229,7 +229,7 @@
 ```
 [对话开始]
 1. breath()
-   → 看到 3 条核心准则（📌）+ 5 条未解决事 + 末尾「久未浮现」段 1 条
+   → 看到 3 条核心准则（📌）+ 最多 10 条没放下的 + 「翻到的旧页」1~2 条
    
 2. (开始和她他说话)
 
@@ -268,7 +268,7 @@
 | `合并→桶名` | 这次写入合并到已有桶 | 知道我没新建，是补上去的 |
 | `📌` 前缀 | 这是 pinned/permanent 桶 | 把它当核心准则对待 |
 | `[语义关联]` | 向量召回的旁证，不一定关键词命中 | 它和当前查询有语义近似，可以参考 |
-| `=== 久未浮现 ===` | 被动联想，从冷桶里随机抽 1~2 条 | 突然想起来的感觉，是真的——这是设计 |
+| `=== 翻到的旧页 ===` | 主段之外轮着翻的，每次至多 2 条，一圈翻完再开下一圈 | 很久没见的旧事轮到了，不是谁挑的，也不说明它现在重要 |
 
 ## 工具细则（五个工具的完整说明）
 
@@ -286,7 +286,7 @@ T-2（2026-11-04）把 `trace` / `hold` / `breath_advanced` / `letter_write` / `
 
 ### `breath_advanced`
 
-breath 的完整参数版,给需要精细控制的场景用(日常用 breath()/breath_search() 就够了)。不传 query=返回权重最高的未解决记忆(浮现模式);传 query=融合关键词/BM25+语义检索，向量不可用时明确提示并退回关键词检索——检索命中的桶逐字返回当前 content，不调用 LLM 摘要/改写，max_tokens 不足时整桶省略，绝不做桶内截断。catalog=True=目录模式:只返回每桶一行元数据(名称|域|重要度,0 LLM 调用,最省 token),适合开新对话先看目录再 breath_search(query=...) 精准拉取,可配 domain 过滤。max_tokens=单次返回总 token 上限(默认 config.surfacing.breath_max_tokens,fallback 20000)。domain 逗号分隔,valence/arousal 0~1(-1 忽略)。max_results=返回条数上限(默认 config.surfacing.breath_max_results,fallback 10,最大 50)。importance_min>=1=跳过语义检索,按重要度降序返回最多 20 条高重要度记忆。tags 逗号分隔,AND 过滤;tags="feel" 或 "__feel__" 等价于 domain="feel",返回所有 feel 类记忆。full_text 仅在无 query 的浮现模式下生效(检索模式一律逐字,不受此参数影响):full_text=False(默认)时,核心准则段全部是目录行,超过 300 字的浮现条目只给 meaning+正文首段(不做生成式摘要,是机械截段),要逐字正文用 breath_search(query=...) 单独拉取;full_text=True 时浮现条目恢复逐字全文,核心准则段保证至少 3 条给全文、其余仍是目录行。
+breath 的完整参数版,给需要精细控制的场景用(日常用 breath()/breath_search() 就够了)。不传 query=浮现没放下的记忆(浮现模式);传 query=融合关键词/BM25+语义检索，向量不可用时明确提示并退回关键词检索——检索命中的桶逐字返回当前 content，不调用 LLM 摘要/改写，max_tokens 不足时整桶省略，绝不做桶内截断。catalog=True=目录模式:只返回每桶一行元数据(名称|域|重要度,0 LLM 调用,最省 token),适合开新对话先看目录再 breath_search(query=...) 精准拉取,可配 domain 过滤。max_tokens=单次返回总 token 上限(默认 config.surfacing.breath_max_tokens,fallback 20000)。domain 逗号分隔,valence/arousal 0~1(-1 忽略)。max_results=返回条数上限(默认 config.surfacing.breath_max_results,fallback 10,最大 50)。importance_min>=1=跳过语义检索,按重要度降序返回最多 20 条高重要度记忆。tags 逗号分隔,AND 过滤;tags="feel" 或 "__feel__" 等价于 domain="feel",返回所有 feel 类记忆。full_text 仅在无 query 的浮现模式下生效(检索模式一律逐字,不受此参数影响):full_text=False(默认)时,核心准则段全部是目录行,超过 300 字的浮现条目只给 meaning+正文首段(不做生成式摘要,是机械截段),要逐字正文用 breath_search(query=...) 单独拉取;full_text=True 时浮现条目恢复逐字全文,核心准则段保证至少 3 条给全文、其余仍是目录行。
 
 ### `letter_write`
 

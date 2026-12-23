@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools.breath import dispatch
 from tools.breath.catalog import surface_catalog
 
@@ -28,20 +29,10 @@ class ExplodingEmbedding:
         raise AssertionError("catalog 模式不允许调用 embedding")
 
 
-class NoopDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        return 1.0
-
-
 def install_runtime(bucket_mgr):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = NoopDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = ExplodingDehydrator()
     rt.embedding_engine = ExplodingEmbedding()
     rt.logger = MagicMock()

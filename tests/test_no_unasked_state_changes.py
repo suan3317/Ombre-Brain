@@ -1,9 +1,8 @@
 """工单 修订 1：随机带出来的记忆守规矩；自动结案、自动归档默认不做；
-Dashboard 存 min_weight=0 不被写回 2.5。"""
+设置页存 0 不被写回默认值。"""
 
 import json
 import random
-import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +45,7 @@ async def _make(bm, content, *, days=60, importance=5, domain=None, tags=None, b
 
 @pytest.fixture
 def runtime(bucket_mgr, decay_eng, monkeypatch):
-    monkeypatch.setattr(rt, "config", {"surfacing": {"min_weight": 0}})
+    monkeypatch.setattr(rt, "config", {"surfacing": {}})
     monkeypatch.setattr(rt, "bucket_mgr", bucket_mgr)
     monkeypatch.setattr(rt, "decay_engine", decay_eng)
     monkeypatch.setattr(rt, "embedding_engine", None)
@@ -56,55 +55,22 @@ def runtime(bucket_mgr, decay_eng, monkeypatch):
     return bucket_mgr
 
 
-# ---------------- A：检索不足 3 条时的随机漂流 ----------------
+# ---------------- A：搜不满 3 条也不随机带 ----------------
 
-async def _drift(monkeypatch, domain="", tag_filter=None):
-    """零匹配 + 必定触发漂流；固定随机种子，多跑几轮把随机抽样跑满。"""
+@pytest.mark.asyncio
+async def test_search_never_adds_what_was_not_searched_for(runtime, monkeypatch):
+    others = [await _make(runtime, f"不相干的旧桶{i}", resolved=bool(i % 2)) for i in range(6)]
+
     async def no_match(*_a, **_k):
         return []
 
     monkeypatch.setattr(rt.bucket_mgr, "search", no_match)
-    monkeypatch.setattr(search_mod.random, "random", lambda: 0.0)
-    out = []
-    for seed in range(12):
-        random.seed(seed)
-        out.append(await search_mod.surface_search(
-            query="绝不会命中的词", max_results=10, max_tokens=10000, domain=domain,
-            valence=-1, arousal=-1, tag_filter=tag_filter or [],
-        ))
-    return "\n".join(out)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("meta", [
-    {"anchor": True, "dont_surface": True},  # G 的构造
-    {"anchor": True},
-    {"dont_surface": True},
-    {"seed": True},
-])
-async def test_drift_never_brings_out_guarded_bucket(runtime, monkeypatch, meta):
-    # floor 压到 0，确保挡住 seed 的是规则，不是"分数不够低"
-    rt.decay_engine.seed_floor = 0.0
-    bid = await _make(runtime, "不许自己冒的", **meta)
-    out = await _drift(monkeypatch)
-    assert bid not in out and "surface_type: random" not in out
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("meta", [{}, {"resolved": True}])
-async def test_drift_still_brings_out_plain_and_resolved(runtime, monkeypatch, meta):
-    bid = await _make(runtime, "普通旧桶", **meta)
-    assert bid in await _drift(monkeypatch)
-
-
-@pytest.mark.asyncio
-async def test_drift_respects_domain_and_tag_filters(runtime, monkeypatch):
-    hit = await _make(runtime, "甲", domain=["Work"], tags=["红"])
-    other_domain = await _make(runtime, "乙", domain=["生活"], tags=["红"])
-    other_tag = await _make(runtime, "丙", domain=["Work"], tags=["蓝"])
-    out = await _drift(monkeypatch, domain="work", tag_filter=["红"])
-    assert hit in out
-    assert other_domain not in out and other_tag not in out
+    monkeypatch.setattr(random, "random", lambda: 0.0)  # 最容易触发随机的情形
+    out = await search_mod.surface_search(
+        query="绝不会命中的词", max_results=10, max_tokens=10000, domain="",
+        valence=-1, arousal=-1, tag_filter=[],
+    )
+    assert not [i for i in others if i in out]
 
 
 # ---------------- A：默认浮现的 3% 偶遇 ----------------
@@ -139,8 +105,14 @@ def _bytes(bm, ids):
 
 
 @pytest.mark.asyncio
-async def test_decay_cycle_changes_nothing_by_default(bucket_mgr, test_config, monkeypatch):
-    test_config["decay"]["threshold"] = 0.3  # 那行 0 丢了的情形，开关都没配
+@pytest.mark.parametrize("decay", [
+    {},
+    {"threshold": 0.3},
+    {"threshold": 9999, "auto_archive_enabled": True},
+    {"auto_resolve_enabled": "true"},
+])
+async def test_decay_cycle_changes_nothing_however_configured(bucket_mgr, test_config, monkeypatch, decay):
+    test_config["decay"].update(decay)
     engine = DecayEngine(test_config, bucket_mgr)
     healed = []
 
@@ -151,44 +123,19 @@ async def test_decay_cycle_changes_nothing_by_default(bucket_mgr, test_config, m
     monkeypatch.setattr(engine, "_self_heal_embeddings", heal)
     ids = await _decay_set(bucket_mgr)
     before = _bytes(bucket_mgr, ids)
-    stats = await engine.run_decay_cycle()
-    assert (stats["archived"], stats["auto_resolved"]) == (0, 0)
-    assert stats["lowest_score"] < 0.3, "确实有该归档的低分桶，不是空跑"
+    await engine.run_decay_cycle()
     assert _bytes(bucket_mgr, ids) == before
     assert healed == [3], "向量自愈照跑"
 
 
 @pytest.mark.asyncio
-async def test_auto_resolve_when_enabled_never_touches_plan_or_letter(bucket_mgr, test_config):
-    test_config["decay"]["auto_resolve_enabled"] = "true"
-    engine = DecayEngine(test_config, bucket_mgr)
-    ids = await _decay_set(bucket_mgr)
-    before = _bytes(bucket_mgr, ids)
-    stats = await engine.run_decay_cycle()
-    after = _bytes(bucket_mgr, ids)
-    assert stats["auto_resolved"] == 1 and stats["archived"] == 0
-    assert (await bucket_mgr.get(ids["dynamic"]))["metadata"]["resolved"] is True
-    assert (after["plan"], after["letter"]) == (before["plan"], before["letter"])
-
-
-@pytest.mark.asyncio
-async def test_auto_archive_when_enabled_still_works(bucket_mgr, test_config):
-    test_config["decay"].update(threshold=0.3, auto_archive_enabled=True)
-    ids = await _decay_set(bucket_mgr)
-    stats = await DecayEngine(test_config, bucket_mgr).run_decay_cycle()
-    assert stats["archived"] == 1
-    active = {b["id"] for b in await bucket_mgr.list_all()}
-    assert ids["dynamic"] not in active and {ids["plan"], ids["letter"]} <= active
-
-
-@pytest.mark.asyncio
-async def test_manual_archive_unaffected_by_switch(bucket_mgr):
+async def test_manual_archive_still_works(bucket_mgr):
     bid = await _make(bucket_mgr, "手动归档")
     assert await bucket_mgr.archive(bid)
     assert bid not in {b["id"] for b in await bucket_mgr.list_all()}
 
 
-# ---------------- D：min_weight=0 存盘 ----------------
+# ---------------- D：设置页存 0 ----------------
 
 class _MCP:
     def __init__(self):
@@ -237,16 +184,24 @@ def config_route(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sent,stored", [(0, 0), ("0", 0), (3.5, 3.5), (None, 2.5), ("", 2.5), ("abc", 1.0)])
-async def test_min_weight_round_trip(config_route, sent, stored):
+@pytest.mark.parametrize("sent,live", [(0, 0.0), ("0", 0.0), (0.7, 0.7)])
+async def test_dehydration_temperature_zero_is_kept(config_route, sent, live):
     call, path = config_route
-    await call("POST", {"surfacing": {"min_weight": 1.0}, "persist": True})
-    await call("POST", {"surfacing": {"min_weight": sent}, "persist": True})
-    assert (await call("GET"))["surfacing"]["min_weight"] == stored
-    assert yaml.safe_load(path.read_text(encoding="utf-8"))["surfacing"]["min_weight"] == stored
+    config_api.sh.dehydrator.temperature = 0.1
+    await call("POST", {"dehydration": {"temperature": sent}, "persist": True})
+    assert config_api.sh.dehydrator.temperature == live
+    assert float(yaml.safe_load(path.read_text(encoding="utf-8"))["dehydration"]["temperature"]) == live
 
 
-def test_dashboard_does_not_swallow_zero_min_weight():
+@pytest.mark.asyncio
+async def test_retired_surfacing_settings_are_ignored(config_route):
+    call, path = config_route
+    await call("POST", {"surfacing": {"min_weight": 3.5, "sampling": {"enabled": True}}, "persist": True})
+    assert "min_weight" not in (await call("GET"))["surfacing"]
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["surfacing"] == {"min_weight": 2.5}, "旧行留着没人读"
+
+
+def test_dashboard_does_not_swallow_zero_temperature():
     html = (ROOT / "frontend" / "dashboard.html").read_text(encoding="utf-8")
-    line = re.search(r"min_weight: .*cfg-sf-min-weight.*", html).group(0)
-    assert "numberOr(" in line and "||" not in line
+    lines = [ln for ln in html.splitlines() if "cfg-dehy-temp" in ln and "<input" not in ln]
+    assert len(lines) == 2 and all("numberOr(" in ln and "||" not in ln for ln in lines)

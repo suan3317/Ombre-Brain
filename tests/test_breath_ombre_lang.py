@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools.breath.catalog import surface_catalog
 from tools.breath.feel import surface_feels
 from tools.breath.importance import surface_by_importance
@@ -18,18 +19,6 @@ from tools.breath.surface import surface_default
 from tools.breath.search import surface_search
 
 _CJK_RE = re.compile(r"[一-鿿]")
-
-
-class DummyDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        if meta.get("pinned") or meta.get("protected") or meta.get("type") == "permanent":
-            return 999.0
-        return float(meta.get("importance") or 5)
 
 
 class NoopEmbedding:
@@ -42,7 +31,7 @@ class NoopEmbedding:
 def install_runtime(bucket_mgr):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = DummyDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = MagicMock()
     rt.embedding_engine = NoopEmbedding()
     rt.dream_engine = None

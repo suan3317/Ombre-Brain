@@ -66,9 +66,7 @@ def test_config(tmp_path):
         },
         "decay": {
             "lambda": 0.05,
-            "threshold": 0.3,
             "check_interval_hours": 24,
-            "emotion_weights": {"base": 1.0, "arousal_boost": 0.8},
         },
         "dehydration": {
             "api_key": os.environ.get("OMBRE_COMPRESS_API_KEY", "test-key"),
@@ -109,9 +107,7 @@ def buggy_config(tmp_path):
         },
         "decay": {
             "lambda": 0.05,
-            "threshold": 0.3,
             "check_interval_hours": 24,
-            "emotion_weights": {"base": 1.0, "arousal_boost": 0.8},
         },
         "dehydration": {
             "api_key": "",
@@ -164,6 +160,20 @@ def bucket_mgr(test_config, fake_embedding_engine):
 def decay_eng(test_config, bucket_mgr):
     from decay_engine import DecayEngine
     return DecayEngine(test_config, bucket_mgr)
+
+
+def came_every_day(bucket_mgr, days=1200):
+    """让这家的钟里每天都有她：来过的日子数 = 自然日数，按几天前造的桶就老几天。"""
+    from datetime import datetime, timedelta, timezone
+    from visit_clock import APPROX, visit_day
+
+    today = visit_day(datetime.now(timezone.utc))
+    bucket_mgr.visit_clock.record_days([today - timedelta(days=i) for i in range(days)], APPROX, "test")
+
+
+@pytest.fixture
+def every_day(bucket_mgr):
+    came_every_day(bucket_mgr)
 
 
 @pytest.fixture

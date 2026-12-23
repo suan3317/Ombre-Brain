@@ -3,8 +3,7 @@
 tools/r1_extract.py — R-1 回放取数:在副本上导出去掉正文和桶名的元数据
 ========================================
 只读。各家数据目录以只读方式挂在 /ro/<家>,脚本拷到容器自己的 /tmp 再用真引擎读,
-结果 JSON 打到 stdout(只有 id、日期、档位、标记、长度和 token 数)。同时用真引擎跑
-40 个固定随机种子的默认浮现,供 r1_decay_replay.py verify 对账。
+结果 JSON 打到 stdout(只有 id、日期、档位、标记、长度和 token 数)。
 用法(断网、只读挂载、用完即弃的容器):
   docker run --rm -i --network none -v <数据>/<家>:/ro/<家>:ro ... <镜像> - < tools/r1_extract.py > data.json
 ========================================
@@ -16,9 +15,6 @@ sys.path.insert(0,'/app/src')
 from utils import parse_iso_datetime,count_tokens_approx,parse_bool
 import yaml
 from bucket_manager import BucketManager
-from decay_engine import DecayEngine
-from tools import _runtime as rt
-from tools.breath import surface as sf
 from tools.breath._verbatim import *
 from ombrebrain.policy.surfacing import SurfacePolicyVM
 V=SurfacePolicyVM.default()
@@ -35,8 +31,7 @@ for h in sorted(os.listdir('/ro')):
         elif d=='config.yaml': shutil.copy(p,b)
     cfg=yaml.safe_load(open(b+'/config.yaml',encoding='utf-8')); cfg['buckets_dir']=b; cfg['ledger_path']=b+'/_ledger/events.jsonl'
     cfg['github_sync']={}
-    bm=BucketManager(cfg); de=DecayEngine(cfg,bm)
-    rt.config=cfg; rt.bucket_mgr=bm; rt.decay_engine=de; rt.logger=logging.getLogger('x')
+    bm=BucketManager(cfg)
     al=asyncio.run(bm.list_all())
     rows=[]
     now=datetime.now()
@@ -50,16 +45,7 @@ for h in sorted(os.listdir('/ro')):
           pinned=bool(m.get('pinned')),protected=bool(m.get('protected')),anchor=bool(parse_bool(m.get('anchor'),default=False)),seed=bool(parse_bool(m.get('seed'),default=False)),
           dont_surface=bool(m.get('dont_surface',False)),superseded_by=m.get('superseded_by'),effective_at=iso(m.get('supersede_effective_at')),
           can=V.evaluate_bucket(x,mode='spontaneous').allowed,n=len(c),tok_full=full,tok_short=short,tok_cat=count_tokens_approx(catalog_line(x,prefix='📌 '))))
-    # 真引擎跑 40 个种子,记录各段 id 作对照
     MT=min(int(cfg['surfacing'].get('breath_max_tokens') or 20000),20000); MR=int(cfg['surfacing'].get('breath_max_results') or 10)
-    ref=[]
-    for s in range(40):
-        random.seed(s); t=asyncio.run(sf.surface_default(MR,MT,[]))
-        sec={}
-        for part in re.split(r'(?==== (?:核心准则|浮现记忆|久未浮现|偶然想起) ===)',t):
-            k=re.match(r'=== (\S+) ===',part)
-            if k: sec[k[1]]=re.findall(r'^\S?.*?\[(?:权重:[\d.]+|久未浮现|偶遇)\] \[bucket_id:([0-9a-zA-Z_-]+)\]',part,re.M)
-        ref.append(sec)
     # 写入日
     ev=collections.defaultdict(lambda:collections.Counter())
     day=lambda t:(t-timedelta(hours=7)).date().isoformat()
@@ -87,5 +73,5 @@ for h in sorted(os.listdir('/ro')):
             else: continue
             try: logs[day(datetime.fromisoformat(d.replace(' ','T')))][k]+=1
             except Exception: pass
-    out[h]=dict(now=now.isoformat(),MT=MT,MR=MR,min_weight=cfg['surfacing'].get('min_weight',2.5),windows=(cfg.get('retention')or{}).get('import_cohort_windows'),rows=rows,ref=ref,ledger_first=first,events=ev,cites=ck,arch=arch,logs=logs)
+    out[h]=dict(now=now.isoformat(),MT=MT,MR=MR,min_weight=cfg['surfacing'].get('min_weight',2.5),windows=(cfg.get('retention')or{}).get('import_cohort_windows'),rows=rows,ledger_first=first,events=ev,cites=ck,arch=arch,logs=logs)
 print(json.dumps(out))

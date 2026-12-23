@@ -2618,7 +2618,7 @@
         <div style="font-weight:600;font-size:13px;margin-bottom:6px;">修复钉选计数 <span class="en">Fix Pinned Count</span></div>
         <div style="font-size:12px;color:var(--text-dim);margin-bottom:8px;line-height:1.6;">
           若「永久桶计数」明显大于面板里实际的钉选数（取消钉选后计数不减、钉新桶老报上限），
-          点这里清理残留的孤儿固化桶：把它们降级回动态桶，释放配额、解开权重卡死。安全幂等，可重复点。
+          点这里清理残留的孤儿固化桶：把它们降级回动态桶，释放配额，也能重新浮现。安全幂等，可重复点。
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <button onclick="fixPinnedDesync()" title="检查并修复 / Check &amp; fix" style="font-size:12px;padding:0 12px;height:32px;display:inline-flex;align-items:center;gap:5px;"><i data-lucide="wrench"></i> 检查并修复</button>
@@ -2844,43 +2844,13 @@
         <button id="visits-add" onclick="addVisitDay()" style="font-size:12px;padding:0 12px;height:36px;">补记</button>
         <span id="visits-msg" style="font-size:12px;"></span>
       </div>
-      <div style="font-size:11px;color:var(--text-light);">你在官方 App 找他聊过、这里没记上的那天,在这里补。同一天只记一次,补了不能撤。</div>
+      <div style="font-size:11px;color:var(--text-light);">你在官方 App 找他聊过、这里没记上的那天,在这里补。同一天只记一次。补错了可以撤,只撤得动补记的。</div>
+      <div id="visits-manual" style="font-size:12px;line-height:2;margin-top:6px;"></div>
     </div>
 
     <!-- ④ 桶行为 -->
     <div class="config-section" id="sec-bucket" data-sgroup="basics">
       <h3>桶行为 <span class="sec-en">Bucket Behavior</span></h3>
-
-      <div style="margin-bottom:18px;">
-        <div style="font-weight:600;font-size:13px;margin-bottom:6px;">呼吸采样 <span style="font-size:11px;color:var(--text-dim);font-weight:400;">/ Breath Sampling</span></div>
-        <div style="font-size:12px;color:var(--text-dim);margin-bottom:10px;line-height:1.7;">
-          <b>关</b>：breath 永远返回得分最高的那条。<br>
-          <b>开</b>：按 score^(1/温度) 加权采样，中等分数的桶也有机会浮现（温度越高越随机；候选不足时自动回退）。
-        </div>
-        <div class="config-row" style="align-items:center;">
-          <label>启用加权采样</label>
-          <div class="hw-toggle-row">
-            <span class="hw-switch" id="sampling-enabled-sw" role="switch" aria-checked="false"
-              onclick="syncHwSwitch(this,'sampling-enabled')"></span>
-            <span class="hw-led" id="sampling-enabled-led"></span>
-            <input type="checkbox" id="sampling-enabled" style="display:none"
-              onchange="syncSwFromCb('sampling-enabled','sampling-enabled-sw','sampling-enabled-led')">
-          </div>
-        </div>
-        <div class="config-row"><label>top_k（候选池）</label><input type="number" id="sampling-topk" min="1" max="50" step="1" style="width:90px;" /></div>
-        <div class="config-row"><label>sample_k（每次抽几条）</label><input type="number" id="sampling-samplek" min="1" max="20" step="1" style="width:90px;" /></div>
-        <div class="config-row">
-          <label>温度 <span id="sampling-temp-val" style="color:var(--accent);">0.7</span></label>
-          <input type="range" id="sampling-temp" min="0.1" max="2.0" step="0.1" value="0.7"
-                 style="flex:1;" oninput="document.getElementById('sampling-temp-val').textContent=this.value;" />
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:6px;">
-          <button class="btn-primary" onclick="saveSamplingSettings()" title="保存 / Save" style="padding:0 14px;height:36px;display:inline-flex;align-items:center;gap:5px;"><i data-lucide="check"></i> 保存 Save</button>
-          <button onclick="testSamplingBreath()" title="试一次 breath / Try a breath" style="font-size:12px;padding:0 12px;height:36px;display:inline-flex;align-items:center;gap:5px;"><i data-lucide="wind"></i> 试Breath</button>
-          <span id="sampling-msg" style="font-size:12px;"></span>
-        </div>
-        <div id="sampling-test-result" style="margin-top:10px;font-size:12px;color:var(--text-dim);"></div>
-      </div>
 
       <div>
         <div style="font-weight:600;font-size:13px;margin-bottom:6px;">默认参数 <span class="en">Defaults</span><span style="font-weight:400;font-size:11px;color:var(--text-light);margin-left:6px;">（与「引擎」共用「保存」按钮）</span></div>
@@ -2892,8 +2862,6 @@
         <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">500-20000。breath 单次返回总 token 上限</div>
         <div class="config-row"><label>feel 历史 token</label><input type="number" id="cfg-sf-feel-tokens" min="500" max="20000" step="500" /></div>
         <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">500-20000。dream / breath(domain=feel) 中新 feel 的全文预算</div>
-        <div class="config-row"><label>浮现权重下限</label><input type="number" id="cfg-sf-min-weight" min="0" max="10" step="0.1" /></div>
-        <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">0-10，默认 2.5。低于此权重的桶不进 breath 默认浮现；breath_search / breath_advanced 的检索不受限</div>
         <div class="config-row"><label>anchor 上限</label><input type="number" id="cfg-anchor-max-count" min="1" max="200" /></div>
         <div style="margin-top:-4px;padding-left:122px;font-size:11px;color:var(--text-light);">1-200，默认 24。坐标系桶(anchor)数量上限，满了要 anchor 新的须先 release 一条旧的。保存后需重启服务生效</div>
         <div class="config-row"><label>梦中称呼清洗</label><input type="text" id="cfg-dream-aliases" placeholder="逗号分隔，如：老公,封燧,Flint,Fable" style="width:280px;" /></div>
@@ -4153,7 +4121,7 @@ async function fixPinnedDesync() {
       msgEl.innerHTML = _SV.ok + ` 计数已对齐，当前钉选 ${pd.pinned} 个，无需修复`;
       return;
     }
-    if (!confirm(`发现 ${n} 个孤儿固化桶（已取消钉选却没降级）。\n将把它们降级回动态桶（释放配额、解开权重卡死），不会删除内容。是否继续？\n\nFound ${n} orphaned pinned bucket(s). They will be demoted back to dynamic (freeing quota, unblocking weight). Continue?`)) {
+    if (!confirm(`发现 ${n} 个孤儿固化桶（已取消钉选却没降级）。\n将把它们降级回动态桶（释放配额、重新参加浮现），不会删除内容。是否继续？\n\nFound ${n} orphaned pinned bucket(s). They will be demoted back to dynamic (freeing quota, unblocking weight). Continue?`)) {
       msgEl.style.color = 'var(--text-dim)'; msgEl.textContent = '已取消';
       return;
     }
@@ -4225,79 +4193,7 @@ async function loadEnvVars() {
   }
 }
 
-// iter 1.9 B: 加权采样面板 / weighted sampling control panel
-async function loadSamplingSettings() {
-  const msg = document.getElementById('sampling-msg');
-  if (!msg) return;
-  try {
-    const resp = await authFetch('/api/settings/sampling');
-    if (!resp) return;
-    const d = await readJsonSafe(resp);
-    setHwSwitch('sampling-enabled', !!d.enabled);
-    document.getElementById('sampling-topk').value = d.top_k;
-    document.getElementById('sampling-samplek').value = d.sample_k;
-    document.getElementById('sampling-temp').value = d.temperature;
-    document.getElementById('sampling-temp-val').textContent = d.temperature;
-  } catch(e) {
-    msg.style.color = 'var(--negative)';
-    msg.textContent = '加载失败: ' + e;
-  }
-}
-
-async function saveSamplingSettings() {
-  const msg = document.getElementById('sampling-msg');
-  msg.style.color = 'var(--text-dim)';
-  msg.textContent = '保存中… / Saving…';
-  const body = {
-    enabled: document.getElementById('sampling-enabled').checked,
-    top_k: parseInt(document.getElementById('sampling-topk').value, 10),
-    sample_k: parseInt(document.getElementById('sampling-samplek').value, 10),
-    temperature: parseFloat(document.getElementById('sampling-temp').value),
-  };
-  try {
-    const resp = await authFetch('/api/settings/sampling', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body),
-    });
-    if (!resp) return;
-    const d = await readJsonSafe(resp);
-    if (resp.ok) {
-      msg.style.color = 'var(--accent)';
-      msg.textContent = '已保存（仅热更新到内存）';
-    } else {
-      msg.style.color = 'var(--negative)';
-      msg.textContent = d.error || '保存失败';
-    }
-  } catch(e) {
-    msg.style.color = 'var(--negative)';
-    msg.textContent = '保存失败: ' + e;
-  }
-}
-
-async function testSamplingBreath() {
-  const out = document.getElementById('sampling-test-result');
-  out.textContent = 'breath 中…';
-  try {
-    const resp = await authFetch('/api/breath?n=5');
-    if (!resp) return;
-    const d = await readJsonSafe(resp);
-    const items = (d.buckets || d.results || []).slice(0, 5);
-    if (!items.length) {
-      out.textContent = '没有候选桶（库可能是空的）';
-      return;
-    }
-    out.innerHTML = '本次浮现：<br/>' + items.map((b, i) => {
-      const nm = esc(b.name || b.id || '(无名)');
-      const sc = (b.score != null) ? ' · ' + Number(b.score).toFixed(3) : '';
-      return (i + 1) + '. ' + nm + sc;
-    }).join('<br/>');
-  } catch(e) {
-    out.textContent = '失败: ' + e;
-  }
-}
-
-// 工具箱已合并进「设置」（方案 A）：采样开关在「桶行为」、外网访问在「我」、
+// 工具箱已合并进「设置」（方案 A）：外网访问在「我」、
 // 立即备份在「GitHub 同步」。原 tool* 开关/动作函数连同 Toolbox tab 一并移除。
 
 const VISIT_KIND_LABEL = { confirmed: '确证', approx: '近似', manual: '补记' };
@@ -4310,8 +4206,28 @@ function renderVisits(d) {
   box.innerHTML = '一共 <b>' + Number(d.total || 0) + '</b> 天:确证 ' + Number(c.confirmed || 0) +
     '、近似 ' + Number(c.approx || 0) + '、补记 ' + Number(c.manual || 0) +
     '<br><span style="font-size:12px;color:var(--text-dim);">最近:' + (recent || '还没有') + '</span>';
+  const manual = document.getElementById('visits-manual');
+  if (manual) manual.innerHTML = (d.manual || []).length ? '补记过的:' + d.manual.map(day =>
+    '<span style="white-space:nowrap;margin-right:12px;">' + esc(day) +
+    ' <button data-day="' + escAttr(day) + '" onclick="undoVisitDay(this)" style="font-size:11px;padding:0 8px;height:26px;">撤回</button></span>').join('') : '';
   const input = document.getElementById('visits-date');
   if (input && d.today) input.max = d.today;
+}
+
+async function undoVisitDay(btn) {
+  const msg = document.getElementById('visits-msg');
+  btn.disabled = true;
+  try {
+    const resp = await authFetch('/api/visits/manual/undo', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ date: btn.dataset.day }),
+    });
+    if (!resp) return;
+    const d = await resp.json();
+    if (!resp.ok) { msg.textContent = d.error || '没撤成。'; return; }
+    msg.textContent = '撤回了。';
+    renderVisits(d.summary);
+  } catch (e) { msg.textContent = '没撤成:' + e.message; }
+  finally { btn.disabled = false; }
 }
 
 async function loadVisits() {
@@ -4589,7 +4505,6 @@ document.querySelectorAll('.tab').forEach(tab => {
       loadConfig();
       refreshEnvConfig();
       loadGithubStatus();
-      loadSamplingSettings();
       loadVisits();
       loadEnvVars();
       loadHostVault();
@@ -4686,13 +4601,26 @@ function buildFilters() {
   });
 }
 
+const BAND_LABEL = { high: '高', mid: '中', low: '低' };
+
+// 高 3/50。名次只有能自己浮上来的才有:已放下、种子、钉选、不浮现、已被取代的只写档位。
+function standingShort(s) {
+  if (!s.band) return '—';
+  return BAND_LABEL[s.band] + (s.rank ? ' ' + s.rank + '/' + s.band_size + (s.tied ? '(并列)' : '') : '');
+}
+
+function standingText(s) {
+  return (s.rank ? '在能自己浮上来的记忆里,本档第 ' + s.rank + ' / ' + s.band_size : '不在能自己浮上来的那一池里') +
+    (s.last_strong ? ' · 上次强信号 ' + s.last_strong : '') + (s.last_shown ? ' · 上次露面 ' + s.last_shown : '');
+}
+
 function filterBuckets(buckets) {
   if (currentFilter === 'all') return buckets;
   if (currentFilter === 'pinned') return buckets.filter(function(b) { return b.pinned; });
   if (currentFilter === 'feel') return buckets.filter(function(b) { return b.type === 'feel'; });
   if (currentFilter === 'unresolved') return buckets.filter(function(b) { return !b.resolved && b.type !== 'permanent' && !b.pinned; });
   if (currentFilter === 'digested') return buckets.filter(function(b) { return b.digested; });
-  if (currentFilter === 'archived') return buckets.filter(function(b) { return b.type === 'archived' || b.score < 0.3; });
+  if (currentFilter === 'archived') return buckets.filter(function(b) { return b.type === 'archived'; });
   if (currentFilter.startsWith('domain:')) {
     var d = currentFilter.slice(7);
     return buckets.filter(function(b) { return (b.domain || []).includes(d); });
@@ -4776,7 +4704,7 @@ function _paintBuckets() {
         '<div class="bucket-row-tags">' +
           domainHtml +
           emotionHtml +
-          '<span class="score">' + (b.score != null ? b.score.toFixed(2) : '—') + '</span>' +
+          '<span class="score" title="' + escAttr(standingText(b)) + '">' + esc(standingShort(b)) + '</span>' +
         '</div>' +
         '<span class="time">' + esc(timeAgo) + '</span>' +
       '</div>' +
@@ -4887,7 +4815,10 @@ async function showDetail(id) {
         '<div class="field"><label>唤醒度 / Arousal</label>A' + (meta.arousal || 0.3).toFixed(2) + '</div>' +
         '<div class="field"><label>模型视角 / Model view</label>' + (meta.model_valence != null ? 'V' + meta.model_valence.toFixed(2) : '—') + '</div>' +
         '<div class="field"><label>重要度 / Importance</label>' + (meta.importance || 5) + '/10</div>' +
-        '<div class="field"><label>权重分 / Weight</label>' + (b.score != null ? b.score.toFixed(4) : '—') + '</div>' +
+        '<div class="field"><label>档位 / Band</label>' + esc(standingShort(b.standing || {})) + '</div>' +
+        '<div class="field"><label>上次强信号 / Last signal</label>' + esc((b.standing || {}).last_strong || '—') + '</div>' +
+        '<div class="field"><label>上次露面 / Last shown</label>' + esc((b.standing || {}).last_shown || '—') + '</div>' +
+        ((b.standing || {}).superseded_by ? '<div class="field"><label>已被取代 / Superseded by</label>' + esc(b.standing.superseded_by) + '</div>' : '') +
         '<div class="field"><label>激活次数 / Activations</label>' + (meta.activation_count != null ? meta.activation_count : 0) + '</div>' +
         '<div class="field"><label>已解决 / Resolved</label>' + (meta.resolved ? _SV.ok : '—') + '</div>' +
         '<div class="field"><label>已消化 / Digested</label>' + (meta.digested ? _SV.ok : '—') + '</div>' +
@@ -5595,7 +5526,7 @@ function drawBucketNetwork(ctx, W, H, data) {
   var colors = { dynamic:'#2F4F4F', permanent:'#9A7B4F', feel:'#8B6A6A', archived:'#B0A590' };
   nodes.forEach(function(n){
     var p=positions[n.id];
-    var r=Math.max(4, Math.min(14, (n.score||0)*0.8));
+    var r=Math.max(4, Math.min(14, 3 + (n.importance||5)));
     var color = colors[n.type] || '#2F4F4F';
     // anchor 节点：朱砂外圈 (#10)
     if (n.anchor) {
@@ -6975,7 +6906,7 @@ async function loadConfig() {
     var dehyNotice = document.getElementById('dehy-key-notice');
     if (dehyNotice) dehyNotice.style.display = cfg.dehydration.api_key_masked ? 'none' : '';
     document.getElementById('cfg-dehy-maxtokens').value = cfg.dehydration.max_tokens || 1024;
-    document.getElementById('cfg-dehy-temp').value = cfg.dehydration.temperature || 0.1;
+    document.getElementById('cfg-dehy-temp').value = numberOr(cfg.dehydration.temperature, 0.1);
     document.getElementById('cfg-emb-enabled').value = cfg.embedding.enabled ? 'true' : 'false';
     document.getElementById('cfg-emb-model').value = cfg.embedding.model || '';
     var embFmtEl = document.getElementById('cfg-emb-format');
@@ -7016,7 +6947,6 @@ async function loadConfig() {
     document.getElementById('cfg-sf-breath-results').value = sf.breath_max_results || 20;
     document.getElementById('cfg-sf-breath-tokens').value = sf.breath_max_tokens || 20000;
     document.getElementById('cfg-sf-feel-tokens').value = sf.feel_max_tokens || 6000;
-    document.getElementById('cfg-sf-min-weight').value = (sf.min_weight === undefined || sf.min_weight === null) ? 2.5 : sf.min_weight;
     var anc = cfg.anchor || {};
     document.getElementById('cfg-anchor-max-count').value = anc.max_count || 24;
     var drm = cfg.dream || {};
@@ -7253,7 +7183,7 @@ async function saveConfig(persist) {
       model: document.getElementById('cfg-dehy-model').value,
       base_url: document.getElementById('cfg-dehy-url').value,
       max_tokens: parseInt(document.getElementById('cfg-dehy-maxtokens').value) || 1024,
-      temperature: parseFloat(document.getElementById('cfg-dehy-temp').value) || 0.1,
+      temperature: numberOr(document.getElementById('cfg-dehy-temp').value, 0.1),
       api_format: (document.getElementById('cfg-dehy-format') || {value:'openai_compat'}).value || 'openai_compat',
     },
     embedding: {
@@ -7267,7 +7197,6 @@ async function saveConfig(persist) {
       breath_max_results: parseInt(document.getElementById('cfg-sf-breath-results').value) || 20,
       breath_max_tokens: parseInt(document.getElementById('cfg-sf-breath-tokens').value) || 20000,
       feel_max_tokens: parseInt(document.getElementById('cfg-sf-feel-tokens').value) || 6000,
-      min_weight: numberOr(document.getElementById('cfg-sf-min-weight').value, 2.5),
     },
     anchor: {
       max_count: parseInt(document.getElementById('cfg-anchor-max-count').value) || 24,

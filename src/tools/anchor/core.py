@@ -13,7 +13,7 @@ pulse 顺带放在这里：它是系统状态 + 桶清单的总览，调用频�
 关键行为：
 - anchor_set / anchor_release：调 bucket_mgr.set_anchor，原样转译结果
 - pulse：聚合 stats + list_all，按 type 分组（normal/feel/plan/letter）
-  逐行展示 icon + 主题 + 情感 + 权重 + 标签
+  逐行展示 icon + 主题 + 情感 + 档位 / 名次 / 上次强信号 / 上次露面 + 标签
 - pulse 同时附带「索引漂移」自检：embedding.db 的 ID 集合与磁盘桶 ID 集合
   对账，缺失/孤儿 > 0 时在状态块顶部告警，提示运行 backfill / clean 脚本
 
@@ -27,6 +27,11 @@ pulse 顺带放在这里：它是系统状态 + 桶清单的总览，调用频�
 """
 
 from typing import Optional
+
+from ombrebrain.policy.surfacing import superseded_by
+from surface_pool import describe, in_pool, is_core, label, superseded_tag
+from utils import parse_bool
+from visit_clock import VisitClockError
 
 from .. import _runtime as rt
 from .._common import check_metadata_size
@@ -132,6 +137,20 @@ async def pulse(include_archive: Optional[bool] = False) -> str:
     if not buckets:
         return status + "\n记忆库为空。"
 
+    # 名次只给浮现池里的；放下的、种子、钉选、被挡住的没有名次。
+    state = rt.bucket_mgr.surface_state
+    try:
+        rt.decay_engine.band_ranked([b for b in buckets if in_pool(b)])
+    except VisitClockError as e:
+        rt.logger.error(f"visit clock unreadable, pulse without ranks: {e}")
+        status += "⚠️ “来过的日子”那张表读不出来，这次排不出名次。请告诉她。\n"
+    superseded_lines = [
+        f"{b['id']} → {superseded_by(b.get('metadata') or {})}"
+        for b in buckets
+        if superseded_by(b.get("metadata") or {})
+        and (is_core(b) or parse_bool((b.get("metadata") or {}).get("seed"), default=False))
+    ]
+
     normal_lines: list[str] = []
     feel_lines: list[str] = []
     plan_lines: list[str] = []
@@ -155,10 +174,6 @@ async def pulse(include_archive: Optional[bool] = False) -> str:
             icon = "✅"
         else:
             icon = "💭"
-        try:
-            score = rt.decay_engine.calculate_score(meta)
-        except Exception:
-            score = 0.0
         domains = ",".join(meta.get("domain", []))
         val = float(meta.get("valence") or 0.5)
         aro = float(meta.get("arousal") or 0.3)
@@ -169,9 +184,10 @@ async def pulse(include_archive: Optional[bool] = False) -> str:
             f"{icon} [{b['id']}]{name_tag}{resolved_tag} "
             f"主题:{domains or '未分类'} "
             f"情感:V{val:.1f}/A{aro:.1f} "
-            f"重要:{meta.get('importance', '?')} "
-            f"权重:{score:.2f}"
+            f"重要:{meta.get('importance', '?')}"
         )
+        if btype not in ("feel", "plan", "letter"):
+            line += f" [{label(describe(b, state))}]{superseded_tag(b)}"
         tags = [t for t in (meta.get("tags", []) or []) if not (t.startswith("__") and t.endswith("__"))]
         if tags:
             line += f" 标签:{','.join(tags)}"
@@ -188,7 +204,16 @@ async def pulse(include_archive: Optional[bool] = False) -> str:
 
     sections = [status]
     if normal_lines:
-        sections.append("=== 记忆列表 ===\n" + "\n".join(normal_lines))
+        sections.append(
+            "=== 记忆列表 ===\n"
+            "（第几/共几 = 在能自己浮上来的记忆里，本档排第几；没写的不在里面：已放下、种子、钉选、"
+            "不浮现、已被取代）\n" + "\n".join(normal_lines)
+        )
+    if superseded_lines:
+        sections.append(
+            "=== 已被取代、但还是钉选或种子 ===\n要不要摘由你定，系统不会自己动。旧 → 新：\n"
+            + "\n".join(superseded_lines)
+        )
     if plan_lines:
         sections.append(f"=== 计划（{len(plan_lines)} 条）===\n" + "\n".join(plan_lines))
     if feel_lines:

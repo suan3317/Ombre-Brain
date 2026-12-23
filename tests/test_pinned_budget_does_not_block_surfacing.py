@@ -47,7 +47,7 @@ def _setup(monkeypatch):
     ordinary = _ordinary("ordinary", "An ordinary memory that fits the leftovers.")
     _install_runtime(OrderedBucketManager([fits, huge, ordinary]))
     monkeypatch.setattr("tools.breath.surface.random.random", lambda: 1.0)
-    ordinary_cost = _full_cost(ordinary, "[权重:10.00] [bucket_id:ordinary]")
+    ordinary_cost = _full_cost(ordinary, "[高 · 第 1/1] [bucket_id:ordinary]")
     assert _line_cost(huge) > ordinary_cost, "测试前提:超长目录行必须比普通条目贵"
     return fits, huge, ordinary, _line_cost(fits) + ordinary_cost
 

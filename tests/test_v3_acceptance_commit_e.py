@@ -25,8 +25,7 @@ DecayEngine.activity_bonus() 把"受高 importance 递减"这条种子专属曲�
 （设计定稿"种子条款"原话）套用到了全部桶（含非 seed），违反同一份定稿
 "不对称原则"明写的"importance 10 / weight 低位的非 seed 桶必须能吃到
 反向匹配与全额 activity_bonus"。已在 src/decay_engine.py 加
-for_seed 参数拆分两条路径（默认 for_seed=False 给通用排序轴全额，
-_calc_seed_score 显式传 for_seed=True 保留种子递减），并同步更新了
+两条路径：非种子全额，种子保留递减，并同步更新了
 tests/test_v3_ranking_commit_c.py 里对应的过期断言。
 """
 
@@ -167,7 +166,7 @@ class TestRegressionD_StalenessCalibrationSyncsAcrossEntryPoints:
 class TestRegressionE_HighImportanceLowWeightNonSeedGetsFullCreditAndStreakClear:
     @pytest.mark.asyncio
     async def test_reverse_match_clears_streak_and_grants_full_activity_bonus_at_importance_10(
-        self, decay_eng, bucket_mgr
+        self, decay_eng, bucket_mgr, every_day
     ):
         """场景：importance=10、weight 低位（老桶，长期没有强信号，retention
         已经衰减到很低）、非 seed 的桶——不对称原则要求它在拿到反向匹配
@@ -204,10 +203,10 @@ class TestRegressionE_HighImportanceLowWeightNonSeedGetsFullCreditAndStreakClear
         """确认这次修正没有牵动种子自己的待遇——种子的 activity 递减是
         设计定稿种子条款明写的，跟这里非 seed 的"全额"要求是两件事。"""
         now = datetime.now()
-        meta_low = {"importance": 1, "last_meaningful_at": now.isoformat()}
-        meta_high = {"importance": 10, "last_meaningful_at": now.isoformat()}
-        assert decay_eng.activity_bonus(meta_high, for_seed=True) == 0.0
-        assert decay_eng.activity_bonus(meta_low, for_seed=True) > 0.0
+        meta_low = {"seed": True, "importance": 1, "last_meaningful_at": now.isoformat()}
+        meta_high = {"seed": True, "importance": 10, "last_meaningful_at": now.isoformat()}
+        assert decay_eng.activity_bonus(meta_high) == 0.0
+        assert decay_eng.activity_bonus(meta_low) > 0.0
 
 
 # ============================================================
@@ -216,7 +215,7 @@ class TestRegressionE_HighImportanceLowWeightNonSeedGetsFullCreditAndStreakClear
 class TestRegressionF_QuotaRepresentationAndMidBandFreshVisibility:
     @pytest.mark.asyncio
     async def test_all_three_bands_represented_and_fresh_mid_bucket_survives_quota(
-        self, decay_eng, bucket_mgr
+        self, decay_eng, bucket_mgr, every_day
     ):
         high_ids = []
         for i in range(6):

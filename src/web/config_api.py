@@ -65,23 +65,6 @@ _USE_CURRENT_SENTINELS = {
 }
 
 
-_DEFAULT_MIN_WEIGHT = 2.5
-
-
-def _parse_min_weight(raw) -> float | None:
-    """surfacing.min_weight 的取值：0 就是 0；空着（null / 空串）用默认；
-    不是有限数字返回 None，调用方保持原值不动。范围 0-10。"""
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return _DEFAULT_MIN_WEIGHT
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value):
-        return None
-    return max(0.0, min(10.0, value))
-
-
 def _norm_provider_url(url: str) -> str:
     """比较 base_url 用：去空白、去尾部斜杠。"""
     return str(url or "").strip().rstrip("/")
@@ -239,9 +222,6 @@ def register(mcp) -> None:
                 "breath_max_results": int(sh.config.get("surfacing", {}).get("breath_max_results") or 20),
                 "breath_max_tokens": int(sh.config.get("surfacing", {}).get("breath_max_tokens") or 20000),
                 "feel_max_tokens": int(sh.config.get("surfacing", {}).get("feel_max_tokens") or 6000),
-                "min_weight": _parse_min_weight(
-                    sh.config.get("surfacing", {}).get("min_weight")
-                ),
             },
             # 返修单一号改动五：anchor 上限从硬编码改为可配置。
             "anchor": {
@@ -346,21 +326,6 @@ def register(mcp) -> None:
                         {"error": f"unsupported embedding backend: {backend_raw}"},
                         status_code=400,
                     )
-            sampling_payload = None
-            if isinstance(body.get("surfacing"), dict):
-                candidate = body["surfacing"].get("sampling")
-                if candidate is not None and not isinstance(candidate, dict):
-                    return JSONResponse(
-                        {"error": "surfacing.sampling must be an object"},
-                        status_code=400,
-                    )
-                sampling_payload = candidate
-            sampling_enabled = (
-                _parse_bool(sampling_payload["enabled"])
-                if isinstance(sampling_payload, dict)
-                and "enabled" in sampling_payload
-                else None
-            )
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
 
@@ -385,7 +350,9 @@ def register(mcp) -> None:
             sh.dehydrator.model = dehy.get("model", sh.dehydrator.model)
             sh.dehydrator.base_url = dehy.get("base_url", sh.dehydrator.base_url)
             sh.dehydrator.max_tokens = int(dehy.get("max_tokens") or sh.dehydrator.max_tokens)
-            sh.dehydrator.temperature = float(dehy.get("temperature") or sh.dehydrator.temperature)
+            # 0 是有效值，不能用 or 兜底
+            if dehy.get("temperature") not in (None, ""):
+                sh.dehydrator.temperature = float(dehy["temperature"])
             sh.dehydrator.timeout_seconds = _positive_float(dehy.get("timeout_seconds"), sh.dehydrator.timeout_seconds)
             sh.dehydrator.api_format = dehy.get("api_format", getattr(sh.dehydrator, "api_format", "openai_compat"))
             if "api_key" in d and d["api_key"]:
@@ -487,12 +454,6 @@ def register(mcp) -> None:
                         updated.append(f"surfacing.{key}")
                     except (TypeError, ValueError):
                         pass
-            # 返修单一号改动三:浮现权重下限,浮点数,0-10。
-            if "min_weight" in body["surfacing"]:
-                val = _parse_min_weight(body["surfacing"]["min_weight"])
-                if val is not None:
-                    sf["min_weight"] = val
-                    updated.append("surfacing.min_weight")
 
         # --- Anchor cap (返修单一号改动五) ---
         if "anchor" in body and isinstance(body["anchor"], dict):
@@ -575,29 +536,6 @@ def register(mcp) -> None:
                         if key in body["surfacing"]:
                             try:
                                 sc_sf[key] = int(body["surfacing"][key])
-                            except (TypeError, ValueError):
-                                pass
-                    if "min_weight" in body["surfacing"]:
-                        val = _parse_min_weight(body["surfacing"]["min_weight"])
-                        if val is not None:
-                            sc_sf["min_weight"] = val
-                    if "sampling" in body["surfacing"] and isinstance(body["surfacing"]["sampling"], dict):
-                        sc_samp = sc_sf.setdefault("sampling", {})
-                        if not isinstance(sc_samp, dict):
-                            sc_samp = {}
-                            sc_sf["sampling"] = sc_samp
-                        src_samp = body["surfacing"]["sampling"]
-                        if sampling_enabled is not None:
-                            sc_samp["enabled"] = sampling_enabled
-                        for key in ("top_k", "sample_k"):
-                            if key in src_samp:
-                                try:
-                                    sc_samp[key] = int(src_samp[key])
-                                except (TypeError, ValueError):
-                                    pass
-                        if "temperature" in src_samp:
-                            try:
-                                sc_samp["temperature"] = float(src_samp["temperature"])
                             except (TypeError, ValueError):
                                 pass
 

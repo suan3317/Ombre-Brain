@@ -7,7 +7,6 @@ import pytest
 
 from bucket_manager import BucketManager
 from bucket_scoring import calc_time_score
-from decay_engine import _days_since_active
 from dehydrator import Dehydrator
 from embedding_engine import EmbeddingEngine
 from import_memory import ImportEngine
@@ -15,6 +14,7 @@ from tools import _common as common
 from tools import _runtime as tools_runtime
 from tools.dream.candidates import collect_candidates
 from utils import load_config, parse_bool
+from visit_clock import visit_day
 from web import config_api
 
 
@@ -92,7 +92,7 @@ def test_utc_timestamp_is_recent_across_scoring_decay_and_dream():
     }
 
     assert calc_time_score(metadata) > 0.99
-    assert _days_since_active(metadata) < 0.01
+    assert visit_day(metadata["last_active"]) == visit_day(datetime.now(timezone.utc))
     assert collect_candidates([{"id": "utc", "metadata": metadata}], 1)[0]["id"] == "utc"
 
 

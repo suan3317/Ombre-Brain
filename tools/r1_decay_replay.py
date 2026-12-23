@@ -10,13 +10,14 @@ tools/r1_extract.py 在副本上导出），在内存里模拟"接下来 60 个�
 没有强信号、没有触碰。
 
 用法：
-  python tools/r1_decay_replay.py verify  data.json            # 和真引擎逐项对账
   python tools/r1_decay_replay.py run     data.json days.json  # 各步出数(JSON 到 stdout)
   python tools/r1_decay_replay.py lanes   data.json days.json  # 修订 2、3:翻页
   python tools/r1_decay_replay.py fallout data.json days.json  # 修订 3:新桶掉出主段后等多久
   python tools/r1_decay_replay.py past    snap.json days.json  # 往回截的主段
 days.json: {"<家>": {"A": [...], "A_from": "YYYY-MM-DD"|null, "B": [...]}}，
 一天从早上 7 点切。A_from 之前没有确证，按日历天算；null = 全程没有确证。
+2026-12-22 的数是对着 2.6.70 的引擎出的;当时逐项对账的 verify 模式随老算法一起拿掉了
+(2.6.72),要重跑对账用 7ca6ae7 那一版。
 ========================================
 """
 from __future__ import annotations
@@ -111,7 +112,7 @@ def axis(r, t, clock, shape, rounded):
 
 
 def old_score(r, t, now0):
-    """calculate_score 的普通路径(非 pinned/feel/seed)。"""
+    """2.6.71 及以前的老衰减分(非 pinned/feel/seed)。引擎里已经没有它,只在这里留作对照。"""
     imp, ac = r["importance"], max(1.0, float(r["activation_count"] or 1))
     x = r["la_t"] or r["created_t"]
     d = max(0.0, (now0 + timedelta(days=t) - x).total_seconds() / 86400)
@@ -387,38 +388,6 @@ class Pages:
     def shown(self, ids):
         for p in self.p.values():
             p.seen(set(ids))
-
-
-# ---------- 对账 ----------
-def verify(data):
-    """用同一串随机种子,和真引擎 surface_default 在副本上的输出逐项比。"""
-    for h, d in data.items():
-        home = Home(d)
-        now0 = home.now0
-
-        class FakeDT(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return now0
-        de.datetime = FakeDT
-        eng = de.DecayEngine({}, None)
-        bad = 0
-        clk = Clock("natural", now0)
-        for r in home.rows:
-            if r["type"] in NON_DYN or r["pinned"] or r["protected"] or r["seed"] or r["anchor"]:
-                continue
-            m = {k: r[k] for k in ("importance", "arousal", "activation_count", "created", "last_active",
-                                   "last_meaningful_at", "semantic_unused_streak", "resolved", "digested")}
-            bad += abs(eng.calculate_score(m) - old_score(r, 0, now0)) > 1.5e-4
-            bad += abs(eng.retention(m, now0) + eng.activity_bonus(m, now0) - axis(r, 0, clk, "exp", True)) > 1.5e-4
-        rule = Rule("base")
-        day = rank_day(home, rule, clk, 0)
-        same = 0
-        for s, ref in enumerate(d["ref"]):
-            o = wake(home, rule, day, random.Random(s), None)
-            mine = {"浮现记忆": o["main"], "久未浮现": o["dormant"], "偶然想起": o["chance"]}
-            same += all([r["id"] for r in v] == ref.get(k, []) for k, v in mine.items())
-        print(f"{h}: 分数不一致 {bad} 条;整次输出(主段次序+久未浮现+偶遇)一致 {same}/{len(d['ref'])}")
 
 
 # ---------- 指标 ----------
@@ -730,7 +699,4 @@ def fallout(data, days, horizon=500):
 
 if __name__ == "__main__":
     mode, args = sys.argv[1], [json.load(open(p, encoding="utf-8")) for p in sys.argv[2:]]
-    if mode == "verify":
-        verify(*args)
-    else:
-        json.dump({"run": run, "past": past, "lanes": lanes, "fallout": fallout}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)
+    json.dump({"run": run, "past": past, "lanes": lanes, "fallout": fallout}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)

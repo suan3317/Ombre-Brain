@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from ombrebrain.policy.surfacing import SurfacePolicyVM
+from surface_pool import describe, in_pool
 from tools._common import check_query_size
 from . import _shared as sh
 
@@ -154,7 +155,7 @@ def register(mcp) -> None:
                         "name": meta.get("name", bid),
                         "kind": "bucket",
                         "type": meta.get("type", "dynamic"),
-                        "score": sh.decay_engine.calculate_score(meta),
+                        "importance": meta.get("importance", 5),
                         "resolved": meta.get("resolved", False),
                         "pinned": meta.get("pinned", False),
                         "anchor": bool(meta.get("anchor")),  # #10
@@ -257,7 +258,7 @@ def register(mcp) -> None:
 
     @mcp.custom_route("/api/breath", methods=["GET"])
     async def api_breath(request: Request) -> Response:
-        """Lightweight breath surface: returns top-N buckets by decay score."""
+        """Read-only look at the surfacing pool in ranked order; turns no pages."""
         from starlette.responses import JSONResponse
         err = sh._require_auth(request)
         if err:
@@ -268,23 +269,18 @@ def register(mcp) -> None:
             return JSONResponse({"error": "n must be an integer in [1,50]"}, status_code=400)
         try:
             all_buckets = await sh.bucket_mgr.list_all(include_archive=False)
-            results = []
-            for bucket in all_buckets:
-                if not _SURFACE_POLICY.evaluate_bucket(bucket, mode="spontaneous").allowed:
-                    continue
-                meta = bucket.get("metadata", {})
-                score = sh.decay_engine.calculate_score(meta)
-                if meta.get("resolved"):
-                    score *= 0.3
-                results.append({
-                    "id": bucket["id"],
-                    "name": meta.get("name", bucket["id"]),
-                    "score": round(score, 4),
-                    "domain": meta.get("domain", []),
-                    "type": meta.get("type", "dynamic"),
-                })
-            results.sort(key=lambda x: x["score"], reverse=True)
-            return JSONResponse({"buckets": results[:n]})
+            ranked = sh.decay_engine.band_ranked([b for b in all_buckets if in_pool(b)])
+            results = [
+                {
+                    "id": b["id"],
+                    "name": b["metadata"].get("name", b["id"]),
+                    **describe(b, sh.bucket_mgr.surface_state),
+                    "domain": b["metadata"].get("domain", []),
+                    "type": b["metadata"].get("type", "dynamic"),
+                }
+                for b in ranked[:n]
+            ]
+            return JSONResponse({"buckets": results})
         except Exception as e:
             return JSONResponse({"error": str(e)}, status_code=500)
 

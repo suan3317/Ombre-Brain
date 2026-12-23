@@ -43,7 +43,7 @@ Ombre Brain 是一套给 LLM 用的长期情绪记忆系统。它的边界是「
 > **多通道职责澄清（refactor-2.0 后）**：
 > - **召回阶段**：rapidfuzz 关键词命中 + BM25 稀疏召回 + 元数据过滤（domain/tags/importance_min）共同决定候选池；
 > - **打分阶段**：embedding 余弦相似度只作为**得分维度之一**乘进 `bucket_manager._score_bucket()`，不会单独触发召回；
-> - **排序阶段**：`decay_engine.calculate_score()` 给出最终衰减分，与上面两个分数加权汇总后排序。
+> - **排序阶段**：按上面几个分数的加权和排序。浮现（不带 query）走另一套名次，见 §5.1，两边互不影响。
 > 也就是说"并联"指的是「三种信号同时进入打分」，不是「三个独立的搜索引擎」。embedding 关闭时仅打分缺一维，召回不受影响。
 
 (开发者侧：所有桶都通过 `bucket_manager.list_all()` 递归遍历目录加载；没有数据库索引，全靠目录扫描。规模 < 几千桶时 OK，再大需要重新设计。)
@@ -111,7 +111,10 @@ Ombre-Brain/
 - **tools/**（MCP 工具应用层）— 详见下面「1.x tools/ 包结构」。
 - **web/**（HTTP/Dashboard 路由层）— 详见下面「1.y web/ 包结构」。从旧 server.py 巨石里拆出的 16 个域模块，每个导出 `register(mcp)`；cookie/CSRF/会话鉴权等共享依赖在 `web/_shared.py`（类比 `tools/_runtime.py`）。
 - **bucket_manager.py** — 桶 CRUD + 多维加权搜索 + `touch()` 激活刷新 + `_time_ripple()` 时间涟漪 + 文件搬运（archive/permanent 之间）。
-- **decay_engine.py** — `calculate_score(metadata)` 单桶活跃度评分；`run_decay_cycle()` 周期扫描 → auto-resolve / archive；后台 asyncio 循环。
+- **decay_engine.py** — `rank_value(metadata)` 一条记忆在本档里的名次值，`band_ranked(buckets)` 排队，`apply_band_quota()` 取 4/4/2；`run_decay_cycle()` 只补缺失的向量，不改任何桶。
+- **surface_pool.py** — 哪些桶能主动出现、属于核心准则还是偶遇池、抬头怎么写；breath / hook / pulse / 后台共用。
+- **surface_state.py** — 翻页的进度和"上次露面"，存在桶目录下的 `_surface_state.json`，不写进桶文件。
+- **visit_clock.py** — 来过的日子表 `_visit_days.json`；年龄按这张表数。
 - **dehydrator.py** — 通过 OpenAI 兼容 LLM API 做四件事：`analyze()` 自动打标、`merge()` 内容融合、`digest()` 日记拆分、`dehydrate()` 摘要压缩；外加 `judge_plan_resolution()` 给 plan 自动结案做 LLM 双判。带 SQLite 缓存避免重复 API 调用。
 - **embedding_engine.py** — 「门面 + 后端」两层向量化：后端只有**一个 OpenAI 兼容 API 实现**（默认 Gemini 云端）；门面负责 SQLite 存取、余弦搜索、孤儿对账、模型/维度一致性校验（不一致记 OB-W005，不阻止启动）。**本地离线向量化**不是另一个后端，而是把 `base_url` 指向 OB 托管的 Ollama 边车（bge-m3，由 `web/ollama_local.py` 拉起子进程）。旧文档的「bge-small-zh / sentence-transformers 懒加载」已废弃。
 - **bm25_index.py** — BM25 稀疏检索（jieba 中文分词），给 `bucket_manager.search()` 提供 TF-IDF 加权的关键词召回（Dim 7）。`rank_bm25` / `jieba` 是软依赖，未装则静默 no-op，不影响其余维度；索引由 BucketManager 持有，写后脏标记、search 时懒重建。
@@ -224,14 +227,12 @@ hold / grow（Claude 决策）
                                            └─ _time_ripple()  ±48h 邻近桶 +0.3
               │
               ▼
-       decay_engine 后台循环（每 24h）→ run_decay_cycle()
-              │
-       auto_archive_enabled(默认 false) 且 score < threshold(0.3)？
-        ├─ 是 → bucket_mgr.archive() → 移入 archive/{domain}/，type="archived"
-        └─ 否 → 继续存活
+       主动浮现（breath() / breath-hook）只读桶文件：名次按来过的日子现算，
+       露面记录写进 _surface_state.json。没有自动结案，也没有自动归档；
+       归档只有一条路：有人手动调 bucket_mgr.archive()。
 ```
 
-(数据流约束：`touch()` 只在**检索命中**时调用，**浮现模式不调用**——这是为了不让 `breath()` 自动浮现重置衰减计时器，否则高活跃桶会永远霸占浮现位。)
+(数据流约束：`touch()` 只在**检索命中**时调用，**浮现模式不调用**——`breath()` 自动端出来的不算"用过"，桶文件一个字节都不动。)
 
 ### 2.2 对话启动序列（CLAUDE_PROMPT.md 规定的 Claude 端行为）
 
@@ -254,10 +255,10 @@ hold(feel=True, source_bucket="xxx", valence=0.45)
   ├─ 写入 buckets/feel/沉淀物/
   ├─ embedding_engine.generate_and_store() （供 dream 结晶检测使用）
   └─ 若 source_bucket 提供 → bucket_mgr.update(source, digested=True, model_valence=0.45)
-                              源桶 resolved_factor → 0.02（加速淡化）
+                              源桶标记为已消化（只是标记，不参与名次）
 
 feel 桶自身：
-  - calculate_score() 固定返回 50.0，永不归档
+  - 不参与名次，永不归档
   - 普通 breath 不浮现（被 type 过滤）
   - 只通过 breath(domain="feel") 或 breath(tags="feel"/"__feel__") 读取
   - 仍参与 dream 的结晶化检测（>0.7 相似度且 ≥3 条 → 提示升级为 pinned）
@@ -286,8 +287,8 @@ feel 桶自身：
 
 1. **Feel 通道**（`domain="feel"` 或 `tags` 含 `"feel"`/`"__feel__"`，仅 `breath_advanced`）：直接拉所有 `type==feel` 桶，按 `created` 倒序展示原文，按 `surfacing.feel_max_tokens`（默认 6000）做 token 预算；**超出预算的旧 feel 折叠为 60 字符单行摘要**，并在末尾追加 `更早的 feel 摘要（N 条，已折叠）` 段。**不排除 anchor 桶**（设计：feel 通道只看 type=feel）。
 2. **重要度批量模式**（`importance_min >= 1`，仅 `breath_advanced`）：跳过语义搜索，按 importance 降序返回 ≤20 条；过滤 `feel/plan/letter` 与 `dont_surface=True`；**不过滤 anchor、不过滤 pinned**（设计：主动按 importance 检索时希望能找到所有重要桶）。
-3. **浮现模式**（无 `query`；`breath()` 固定走这里）：钉选桶始终展示为「核心准则」+ 未解决桶按衰减分排序，**冷启动**（`activation_count==0 && importance>=8`）的桶最多 2 个插到最前；后续排序**有两条互斥路径**：当 `surfacing.sampling.enabled=true` 时走加权无放回采样（`top_k` / `sample_k` / `temperature` 控制；详见 §7.1），否则走原 Top-1 固定 + Top-2~20 随机洗牌；按 `max_results` 硬截断。**排除 anchor 桶**（设计：anchor 是坐标系，不该随机冒泡干扰日常浮现；这是浮现模式独有的过滤）。浮现**不调用** `touch()`。**末尾追加 `=== 久未浮现 ===`** 段（iter 1.6 §7 被动联想）：从 `activation_count==0 && importance>=8` 或 `importance>=9 && 距 last_active>7天` 的桶里随机抽 1~2 条，模拟「突然想起来」。
-4. **检索模式**（有 `query`；`breath_search()` 固定走这里）：每个 query 只生成一次查询向量，与 rapidfuzz/BM25 多维评分共同进入 `BucketManager.search()` → 过滤 `feel/plan/letter`，**pinned/permanent 仍可被检索命中（不过滤），命中后加 📌 前缀** → 纯语义候选相似度 `>=0.65` 标 `[语义关联]`，且不能绕过 domain/tags/type 过滤 → 命中时 `touch()` → 结果不足 3 条时 40% 概率随机漂浮 1~3 条低权重旧桶。embedding 不可用时明确提示后继续关键词/BM25；桶一旦命中，返回层直接使用当前存储的完整 `content`，不调用 dehydrate、不剥除 wikilink、不截断或改写。**不过滤 anchor**（设计：主动检索时希望能找到坐标系桶）。
+3. **浮现模式**（无 `query`；`breath()` 固定走这里）：四段。**核心准则**=钉选；**浮现记忆**=高 4 / 中 4 / 低 2，各档按 §5.1 的名次取前几条，预算紧时先保证每档有人、再按次序填满；**翻到的旧页**=§5.2 的翻页，每次至多 2 条；**偶然想起**=3% 概率带 1~3 条已放下的。排除 anchor、种子、`dont_surface`、已被取代、已放下的（取代是例外：钉着的照样在核心准则里出现，并标明被谁取代）。带 `tags`/`domain` 时只出主段，不翻页、不记位置。抬头写成 `[高 · 第 3/50 · 上次强信号 12-20 · 上次露面 12-21]`。浮现**不调用** `touch()`。
+4. **检索模式**（有 `query`；`breath_search()` 固定走这里）：每个 query 只生成一次查询向量，与 rapidfuzz/BM25 多维评分共同进入 `BucketManager.search()` → 过滤 `feel/plan/letter`，**pinned/permanent 仍可被检索命中（不过滤），命中后加 📌 前缀** → 纯语义候选相似度 `>=0.65` 标 `[语义关联]`，且不能绕过 domain/tags/type 过滤 → 命中时 `touch()`；搜到几条给几条，不随机凑数；已被取代的照样给，并标明被谁取代。embedding 不可用时明确提示后继续关键词/BM25；桶一旦命中，返回层直接使用当前存储的完整 `content`，不调用 dehydrate、不剥除 wikilink、不截断或改写。**不过滤 anchor**（设计：主动检索时希望能找到坐标系桶）。
 
 (实现注意：`tags="feel"` 在第一个分支被映射为 `domain="feel"` 后清出 tag_filter；其它 tag 走 AND 过滤；`max_tokens` 上限 20000，`max_results` 上限 50；`importance_min` 模式下硬上限 20 条不可调；浮现模式中钉选桶**不计入** `max_results` 上限。)
 
@@ -339,7 +340,7 @@ feel 桶自身：
 签名：`dream(window_hours=48)`（默认 48h 窗口；clamp 到 1~336h）
 
 - 默认取过去 48 小时内 `created` 或 `last_active` 任一在窗口内的桶（排除 permanent/feel/pinned/protected/plan/letter）
-- 排序：先按 `last_active` 倒序；候选超过 **40 个**时改按 `decay_engine.calculate_score()` 降序截断到前 40，避免一次涌进来太多撑爆上下文
+- 排序：先按 `last_active` 倒序；候选超过 **40 个**时改按浮现名次（先分档、档内按名次值）截断到前 40，避免一次涌进来太多撑爆上下文
 - 拼接桶摘要（完整正文，不截断）+ 自省引导 header
 - embedding 启用时附加：连接提示（最相似对，`>0.5`）+ feel 结晶提示（一条 feel 与 ≥2 条其它 feel 相似度 `>0.7` → 建议升级为 pinned）
 - 末尾追加 `=== 你的 active plans ===` 全量列表
@@ -363,7 +364,7 @@ feel 桶自身：
 
 `letter_read(query="", limit=10, author="", date_from="", date_to="")` —— 无 query 时按 `letter_date` 或 `created` 倒序；有 query 且 embedding 启用时用向量相似度排序。
 
-信件特性：永不衰减（`calculate_score` 固定 50）、永不合并、不参与压缩；普通 `breath` 不浮现（被 `feel/plan/letter` 过滤）；`/breath-hook`（SessionStart）末尾追加双方各最新一封。
+信件特性：永不衰减（不参与名次）、永不合并、不参与压缩；普通 `breath` 不浮现（被 `feel/plan/letter` 过滤）；`/breath-hook`（SessionStart）末尾追加双方各最新一封。
 
 ### 3.9 `anchor` — 标记坐标系桶（iter 2.0）
 
@@ -371,7 +372,7 @@ feel 桶自身：
 
 把指定桶的 `anchor` frontmatter 字段置为 `True`。**硬上限 24**（`BucketManager.ANCHOR_LIMIT`），由 `set_anchor()` 入口校验；`update()` 透传路径也补了同样校验（False→True 切换时计数，已是 anchor 的重复设置幂等）。超过上限返回 `{ok:False, error:"anchor 已达上限 24"}`，REST 端点 `/api/bucket/{id}/anchor` 返回 **409**。
 
-语义：anchor 是「坐标系」——告诉模型「这是定位用的参照点，不是日常需要冒出来的内容」。anchor 桶**不参与无参 `breath()` 浮现**，但 `query` / `domain` / `importance_min` 等显式检索仍可命中。**与 pinned / dont_surface / weight 完全独立**，不参与 `calculate_score()`。
+语义：anchor 是「坐标系」——告诉模型「这是定位用的参照点，不是日常需要冒出来的内容」。anchor 桶**不参与无参 `breath()` 浮现**，但 `query` / `domain` / `importance_min` 等显式检索仍可命中。**与 pinned / dont_surface / weight 完全独立**，不参与浮现名次。
 
 ### 3.10 `release` — 释放坐标系标记（iter 2.0）
 
@@ -415,7 +416,6 @@ feel 桶自身：
 | `/api/bucket/{id}/archive` | POST | 🔒 | 软删除（移入 archive/） |
 | `/api/bucket/{id}/forget` | POST | 🔒 | iter 1.8：切换 `dont_surface`。桶仍在磁盘，只是不再被无参 `breath()` 主动浮现，关键词搜索仍可达 |
 | `/api/buckets/forget` | POST | 🔒 | iter 1.9：批量设置 `dont_surface`。Body `{ids:[...], dont_surface: bool}`。返回 `{ok, updated:[], missing:[], errors:[]}` |
-| `/api/settings/sampling` | GET / POST | 🔒 | iter 1.9：dashboard 的加权采样面板。GET 返回当前 `surfacing.sampling.{enabled,top_k,sample_k,temperature}`；POST 校验范围后热更新到内存 config（不写回 yaml） |
 | `/api/anchors` | GET | 🔒 | iter 2.0：列出所有 anchor 桶（按 `created` 升序），返回 `{ok, count, limit, anchors:[...]}` |
 | `/api/bucket/{id}/anchor` | POST | 🔒 | iter 2.0：toggle anchor 标记。Body 可传 `{value: bool}` 强制设置；不传则切换。已满 24 时返回 **409** + `{error, count, limit}` |
 | `/api/bucket/{id}` | DELETE | 🔒 | 删除到档案：移入 `archive/` 并写 `deleted_at`，需 `?confirm=true`；不做物理抹除 |
@@ -1196,7 +1196,7 @@ Phase 47 后，`LegacyRuntime` 会暴露 `score_retrieval_bucket(...)` / `rank_r
 | `grow_batch_id` | str (`g_<12hex>`) | 不写 | **iter 2.0**：仅 `grow` 创建的桶有此字段，同一次 `grow` 调用里所有新建桶共享同一个 batch_id（包括短路径，即使只产出一条）。dashboard 可按 batch 聚合「这次日记一共归档了哪些事件」。合并不写此字段（合并到的老桶可能来自完全不同的批次/工具，硬覆盖会丢失原始批次信息）。 | ❌ |
 | `last_merged_by` | str (`hold`/`grow`) | 不写 | **iter 2.0**：仅在桶被合并时由 `_common.merge_or_create` 写入，记录「最近一次合并是被哪个工具触发的」。原桶最初来源仍由 `source_tool` 表达。 | ❌ |
 
-**关键设计决定**：所有 1.8 新字段都不参与 `decay_engine.calculate_score`。它们是「为什么 / 怎么对待」的元数据，不是「多重要」的算分输入——避免把记忆变成可被优化的目标函数。
+**关键设计决定**：所有 1.8 新字段都不参与浮现名次。它们是「为什么 / 怎么对待」的元数据，不是「多重要」的算分输入——避免把记忆变成可被优化的目标函数。
 
 老桶（无这些字段）读出时全部走默认值，不会崩；可选的一次性回填脚本：
 
@@ -1230,59 +1230,34 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ## 5. 衰减与评分公式
 
-### 5.1 衰减分（decay_engine.calculate_score）
+### 5.1 浮现名次（decay_engine.rank_value）
 
 ```
-final_score = importance × activation_count^0.3
-              × e^(-λ × days_since)
-              × combined_weight
-              × resolved_factor
-              × urgency_boost
+名次值 = 重要度 × 遗忘曲线(t) × 没用上的折扣 + 强信号加成
 ```
 
-**权重分段（关键设计）**：
+- **t = 出生那天之后，她来过的日子数**（`visit_clock.days_after`，一天从洛杉矶早上 7 点算起）。她不来，谁都不变老。
+- **遗忘曲线**：t ≤ 30 时 `e^(−λt)`；之后 `e^(−30λ) × (30/t)^(30λ)`，两段在 30 天处接上，永远不到零。
+- **λ** = `decay.lambda`（0.05）；重要度 < 6 且连续没用上不满 5 次时减半。
+- **没用上的折扣**：重要度 < 6 且连续没用上满 10 次，× 7/8。
+- **强信号加成**：`2 × e^(−d/3)`，d = 上次强信号那天之后来过的日子数；种子的加成再 ×（10−重要度）/9。
+- 情绪强度、激活次数、`digested`、最后活动时间都不参与。
 
-- 短期（`days_since ≤ 3`）：`combined_weight = time_weight × 0.7 + emotion_weight × 0.3`（时间主导）
-- 长期（`days_since > 3`）：`combined_weight = emotion_weight × 0.7 + time_weight × 0.3`（情感主导）
+档位只看重要度：高 ≥ 8，中 6–7，低 ≤ 5。各档自己排，同分按 bucket_id，档之间不比大小。
 
-**子权重**：
+### 5.2 翻页（surface_state.SurfaceState）
 
-- `time_weight = 1.0 + e^(-hours/36)` —— t=0→×2.0，~36h 半衰，72h 后 ≈×1.14，∞→×1.0
-- `emotion_weight = base(1.0) + arousal × arousal_boost(0.8)` —— arousal=0 → 1.0；arousal=1 → 1.8
+主段之外每次再翻至多 2 条：高档一条道，中低档一条道（中、低按 2:1 穿插）；一条道没得翻就让给另一条。
 
-**修正因子**：
+- 每档一圈一冻结：开圈时记下当时不在主段的，按名次排好，一圈里不重排。
+- 中途从主段掉出来的接到队尾；从没进过主段的新桶等下一圈。
+- 主段里已经出现的划掉；放下了、被取代了的自动跳过。
+- 预算放不下的不算翻过，也不堵住后面的，下次再试；整条队没有一条放得下全文时，给首段。
+- 状态读坏了：另存 `.bad`，从头开圈，浮现照常。
 
-| 状态 | 因子 |
-|---|---|
-| 未解决 | `resolved_factor = 1.0` |
-| `resolved=True` | `resolved_factor = 0.05` |
-| `resolved=True && digested=True` | `resolved_factor = 0.02` |
-| `arousal > 0.7 && !resolved` | `urgency_boost = 1.5` |
+### 5.3 不做的事
 
-**短路返回**（不走公式）：
-
-| 条件 | 返回值 |
-|---|---|
-| `pinned` 或 `protected` 或 `type=="permanent"` | 999.0 |
-| `type` 在 `("feel", "plan", "letter")` | 50.0 |
-
-(改动注意：activation_count 必须 `float()` 而非 `int()`，否则 `_time_ripple` 写入的 0.3 增量会被截断——B-03。)
-
-### 5.2 自动结案（auto-resolve）
-
-开关 `decay.auto_resolve_enabled`，**默认 false（不做）**。plan / letter 永远跳过。打开后每个 `run_decay_cycle()` 中：
-
-```
-if not resolved && importance ≤ 4 && days_since > 30:
-    bucket_mgr.update(bucket_id, resolved=True)
-    meta["resolved"] = True   # ← 关键：本地 meta 同步刷新，下面 calculate_score 立即生效（B-08）
-```
-
-(改动注意：必须立即更新本地 `meta` dict，否则该桶在本轮 cycle 仍按未结案分计算，archive 判定要等下一轮。)
-
-### 5.3 自动归档
-
-开关 `decay.auto_archive_enabled`，**默认 false（不做，threshold 是多少都不归档）**；手动归档不受影响。打开后：`score < threshold(0.3)` → `bucket_mgr.archive()`：读 frontmatter 改 `type="archived"` → 写回 → `shutil.move()` 到 `archive/{primary_domain}/`。
+没有自动结案，没有自动归档，没有低于多少分就不出现的线。`run_decay_cycle()` 只补缺失的向量。
 
 ### 5.4 搜索评分（bucket_manager.search）
 
@@ -1356,13 +1331,8 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `embedding.model` | `gemini-embedding-001` | 云端模型名；本地则填 Ollama 模型名（如 `bge-m3`） |
 | `embedding.base_url` | （继承 dehydration） | 可独立配置 |
 | `embedding.api_key` | （继承 dehydration） | 可独立配置 |
-| `decay.lambda` | `0.05` | 衰减速率 λ |
-| `decay.auto_archive_enabled` | `false` | 低分桶自动归档，默认不做 |
-| `decay.auto_resolve_enabled` | `false` | 重要度 ≤4 且 30 天没激活的自动结案，默认不做；不碰 plan / letter |
-| `decay.threshold` | `0.3` | 归档分阈值，自动归档打开时才用 |
-| `decay.check_interval_hours` | `24` | 后台扫描间隔 |
-| `decay.emotion_weights.base` | `1.0` | 情感权重基值 |
-| `decay.emotion_weights.arousal_boost` | `0.8` | arousal 加成系数 |
+| `decay.lambda` | `0.05` | 每过一个来过的日子的衰减速率 λ |
+| `decay.check_interval_hours` | `24` | 补向量的循环间隔 |
 | `matching.fuzzy_threshold` | `50` | 搜索分下限 |
 | `matching.max_results` | `5` | search() 默认上限（被 breath 覆盖为 20） |
 | `scoring_weights.topic_relevance` | `4.0` | topic 权重 |
@@ -1380,10 +1350,6 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `surfacing.breath_max_tokens` | `10000` | 覆盖 `breath` 默认 max_tokens |
 | `surfacing.breath_max_results` | `20` | 覆盖 `breath` 默认 max_results |
 | `surfacing.feel_max_tokens` | `6000` | Feel 通道 与 dream feel 历史段的 token 预算，超出折叠为 60 字摘要 |
-| `surfacing.sampling.enabled` | `false` | 浮现模式加权采样总开关；false 走原 Top-1 + shuffle |
-| `surfacing.sampling.top_k` | `5` | 候选池大小（按衰减分取前 k） |
-| `surfacing.sampling.sample_k` | `2` | 从池里无放回抽 k 条返回 |
-| `surfacing.sampling.temperature` | `0.7` | 权重 = score^(1/temperature)；>1 更均匀，<1 更偏向高分桶 |
 | `wikilink.*` | （已废弃） | wikilink 自动注入已禁用，由 LLM prompt 直接生成 `[[]]`；`config.example.yaml` 不再给出可配置项 |
 
 ### 7.2 环境变量
@@ -1414,20 +1380,17 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 ## 8. 硬编码值清单（按位置归类）
 
-### 8.1 decay_engine.py
+### 8.1 decay_engine.py / surface_state.py
 
 | 值 | 位置 | 用途 |
 |---|---|---|
-| `999.0` | `calculate_score` | pinned/protected/permanent 桶分数 |
-| `50.0` | `calculate_score` | feel/plan/letter 桶固定分 |
-| `0.3` (指数) | `calculate_score` | `activation_count^0.3` 巩固指数 |
-| `3.0` (天) | `calculate_score` | 短期/长期切换阈值 |
-| `0.7 / 0.3` | `calculate_score` | 短/长期权重分配 |
-| `36.0` (小时) | `_calc_time_weight` | 新鲜度半衰期 |
-| `0.7` | `calculate_score` | urgency 触发 arousal 阈值 |
-| `1.5` | `calculate_score` | urgency_boost 倍数 |
-| `0.05 / 0.02` | `calculate_score` | resolved / resolved+digested 因子 |
-| `4` / `30 天` | `run_decay_cycle` | auto-resolve 阈值 |
+| `30` | `_KNEE_DAYS` | 指数换幂函数的那一天 |
+| `3` | `_BONUS_FADE_DAYS` | 强信号加成的淡出 |
+| `4 / 4 / 2` | `DEFAULT_BAND_QUOTA` | 主段高 / 中 / 低席位 |
+| `8 / 6` | `_BAND_HIGH_MIN` / `_BAND_MID_MIN` | 档位线 |
+| `5 / 10` | `_NEG_FEEDBACK_STREAK_*` | 宽限结束 / 再打 7/8 的次数 |
+| `50` | `_BACKFILL_MAX_PER_CYCLE` | 每轮最多补几条向量 |
+| `2` | `surface_state.MAX_TURNS` | 每次至多翻几条 |
 
 ### 8.2 bucket_manager.py
 
@@ -1447,12 +1410,8 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 |---|---|---|
 | `10000` / `20000` | `breath` | max_tokens 默认 / 上限 |
 | `20` / `50` | `breath` | max_results 默认 / 上限 |
-| `2` | `breath` 浮现 | 冷启动桶数上限 |
-| `8` | 冷启动 | importance >= 8 才进入冷启动 |
-| `20` | `breath` 浮现 | top-1 固定 + top-2~20 随机 |
 | `0.65` | `breath` 检索 | 纯语义候选进入结果池的余弦相似度下限 |
 | `0.2` | `breath` 检索 | 情感重构系数 `(q_v - 0.5) × 0.2`，最大 ±0.1 |
-| `3` / `0.4` / `2.0` / `1~3` | `breath` 检索 | 随机漂浮触发条件 / 概率 / 池阈值 / 数量 |
 | `30` 字符 | `grow` | 短内容快速路径阈值 |
 | `0.7` | `_check_plan_resolution` | plan 自动结案向量预筛 |
 | `0.7` | dream | feel 结晶相似度阈值 |
@@ -1484,7 +1443,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `breath` 检索 | `search` 异常 | 返回「检索过程出错，请稍后重试。」 |
 | `breath` 检索 | embedding 不可用 / 查询失败 | 明确附加「检索降级」提示，跳过向量通道，继续 rapidfuzz + BM25 |
 | `breath` 检索展示 | embedding 不可用 | 明确附加「检索降级」提示，使用关键词/BM25；命中正文仍逐字完整返回 |
-| `breath` 检索 | 结果 < 3 | 40% 概率随机漂浮 1~3 条低权重旧桶 |
+| `breath` 浮现 | 来过的日子表读不出 | 直接说明日子表坏了，不拿 0 天顶替 |
 | `hold` `analyze` 失败 | API 异常 | 正文逐字落盘，元数据使用本地中性默认值并明确提示；绝不压缩正文 |
 | `hold` 合并搜索失败 | search 异常 | 直接走新建路径 |
 | `hold` 合并融合失败 | merge 异常 | 直接走新建路径 |
@@ -1516,7 +1475,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | B-05 | 🟠 中 | `bucket_manager.py` | `_calc_time_score()` | 时间衰减系数 0.02 而非 0.1（旧值衰减过快） | `tests/regression/test_issue_B05.py` |
 | B-06 | 🟠 中 | `bucket_manager.py` | 评分权重 | `w_time` 默认 1.5（原 2.5 过偏近期） | `tests/regression/test_issue_B06.py` |
 | B-07 | 🟠 中 | `bucket_manager.py` | `_calc_topic_score()` | `content_weight` 默认 1.0（原 3.0 让正文堆砌打败精确名匹配） | `tests/regression/test_issue_B07.py` |
-| B-08 | 🟡 低 | `decay_engine.py` | `run_decay_cycle()` | auto-resolve 后立即 `meta["resolved"]=True` 同轮降权生效 | `tests/regression/test_issue_B08.py` |
+| B-08 | 🟡 低 | `decay_engine.py` | `run_decay_cycle()` | 自动结案已整个拿掉（2.6.72），此条不再适用 | — |
 | B-09 | 🟡 低 | `server.py` | `hold()` | 用户传入 valence/arousal=0.0 也算有效，优先于 analyze 结果 | `tests/regression/test_issue_B09.py` |
 | B-10 | 🟡 低 | `bucket_manager.py` | `create()` | feel 桶 domain=[] 不被填充为 `["未分类"]` | `tests/regression/test_issue_B10.py` |
 
@@ -1534,7 +1493,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 | 症状 | 文件 | 函数 |
 |---|---|---|
-| `breath()` 无参返回「权重池平静」但桶其实存在 | `tools/breath/` | 浮现分支；检查 `bucket_mgr.list_all()` 是否漏遍历某子目录 |
+| `breath()` 无参没端出任何记忆但桶其实存在 | `tools/breath/` | 浮现分支；检查 `bucket_mgr.list_all()` 是否漏遍历某子目录，再看 `surface_pool.in_pool()` |
 | 应该浮现的钉选桶没出现 | `tools/breath/` | 浮现分支的 pinned 过滤；`bucket_mgr.create` 是否写入 `pinned: True` |
 | 钉选桶 importance 不是 10 | `bucket_manager.py` | `create()`（pinned 锁 10）+ `update()`（pinned 重新锁 10） |
 | 检索结果排序看着不对 | `bucket_manager.py` | `search()` Layer 2 + `_calc_topic_score / _calc_emotion_score / _calc_time_score` |
@@ -1543,7 +1502,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | 向量搜索没生效 | `embedding_engine.py` + `tools/breath/search.py` | `enabled` 是否为 True；`search_similar_strict` 是否触发降级提示；用 `tools/evaluate_retrieval.py --with-embedding` 对比基线 |
 | 向量后端切换不生效 | `web/config_api.py` | `/api/config` POST 中 embedding.backend 分支必须 `EmbeddingEngine(config)` 完整重建 |
 | `breath(domain="feel")` 返回空但有 feel 桶 | `bucket_manager.py` | `list_all()` `dirs` 列表必须含 `self.feel_dir` |
-| Top-1 永远是同一个桶 | `tools/breath/` | 浮现分支 `top1` 固定逻辑；想加多样性需改成 sampling |
+| 主段天天是同样几条 | `decay_engine.py` | 她没来过新的一天时名次不变，这是设计；轮换由「翻到的旧页」负责 |
 
 ### 11.2 存储 / 合并类
 
@@ -1562,11 +1521,11 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 | 症状 | 文件 | 函数 |
 |---|---|---|
-| 桶不该归档却被归档了 | `decay_engine.py` | `calculate_score`；检查是否漏 pinned/protected/permanent/feel 短路 |
-| auto-resolve 后桶分数没降 | `decay_engine.py` | `run_decay_cycle` 中 `meta["resolved"] = True` 必须在 `update` 后立即执行（B-08） |
-| 时间涟漪不生效 | `bucket_manager.py` | `_time_ripple` 写入 `+0.3` 后 `calculate_score` 必须用 `float()` 而非 `int()`（B-03） |
-| 新建重要桶没被冷启动浮现 | `bucket_manager.py` | `create()` 初始 `activation_count=0`（B-04）；`server.py:breath` 冷启动条件 `==0` |
-| 30 天前的高情感桶被归档了 | `decay_engine.py` | 长期分支 `emotion×0.7` 检查 arousal 字段；`urgency_boost` 触发条件 |
+| 桶不见了、怀疑被归档 | `bucket_manager.py` | 只有手动 `archive()` 会归档；查台账 |
+| 某条一直不露面 | `surface_pool.py` / `surface_state.py` | `in_pool()` 看有没有被挡；`_surface_state.json` 看排在队里第几 |
+| 时间涟漪不生效 | `bucket_manager.py` | `_time_ripple` 只加激活次数（+0.3），现在只影响检索，不影响浮现名次 |
+| 新桶没马上出现 | `decay_engine.py` | 没有插队；新桶年龄 0，按名次排。没进主段的等下一圈翻页 |
+| 桶在 archive/ 里 | `bucket_manager.py` | 没有自动归档，只能是有人手动归档或删除 |
 
 ### 11.4 系统 / 部署类
 
@@ -1614,7 +1573,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 9. **Dashboard 只提供「主动遗忘」「归档」和「删除到档案」**。单桶 DELETE 会移入 `archive/` 并写 `deleted_at`；物理删除 UI 已移除，旧 `/api/buckets/purge` 仅返回 410。
 
-10. **冷启动检测最多 2 个**。`importance >= 8` 的新桶超过 2 个时，第 3 个开始按普通衰减分排队，可能被压在 top-20 后随机洗牌。如果用户一次性钉选 5 条核心准则后又新建 3 个 importance=10 的事件桶，会感到「我刚建的核心事件没浮现」。
+10. **新桶不插队**。新建的桶年龄为 0，按名次排进自己那一档；一下子新建很多高重要度的，主段只坐得下 4 条，其余等下一圈翻页。
 
 11. **Letter 不参与压缩但仍生成 embedding**。原文如果非常长（>2000 字符）embedding 只看前 2000 字符——长信件的语义检索会偏向开头。这是已知 trade-off，未来若需要可改为分段 embedding。
 

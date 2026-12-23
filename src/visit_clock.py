@@ -149,6 +149,7 @@ class VisitClock:
             "total": len(days),
             "counts": counts,
             "first": ordered[0] if ordered else None,
+            "manual": [d for d in reversed(ordered) if days[d]["kind"] == MANUAL],
             "recent": [{"day": d, **days[d]} for d in reversed(ordered[-recent:])],
             "today": visit_day(datetime.now(timezone.utc)).isoformat(),
         }
@@ -191,15 +192,35 @@ class VisitClock:
                     continue
                 table[day] = {"kind": kind, "via": str(via or "")[:40],
                               "at": now.isoformat(timespec="seconds")}
+                if old is not None and kind == MANUAL:
+                    table[day]["was"] = old  # 盖在近似上的补记,撤回时还得还回去
                 changed = True
                 if old is None:
                     added.append(day)
             if changed:
-                body = {"version": 1, "days": {d: table[d] for d in sorted(table)}}
-                atomic_write_text(self.path, json.dumps(body, ensure_ascii=False, indent=1) + "\n")
-                self._stamp = None
-                self._load()
+                self._save(table)
         return added
+
+    def _save(self, table: dict[str, dict]) -> None:
+        body = {"version": 1, "days": {d: table[d] for d in sorted(table)}}
+        atomic_write_text(self.path, json.dumps(body, ensure_ascii=False, indent=1) + "\n")
+        self._stamp = None
+        self._load()
+
+    def undo_manual(self, day: date | str) -> bool:
+        """撤回一天补记。只动来源是"补记"的:确证、近似的不碰,返回 False。"""
+        key = (day if isinstance(day, date) else parse_day(day)).isoformat()
+        with self._exclusive():
+            table = dict(self._load(strict=True))
+            row = table.get(key)
+            if row is None or row["kind"] != MANUAL:
+                return False
+            if row.get("was"):
+                table[key] = row["was"]
+            else:
+                del table[key]
+            self._save(table)
+        return True
 
     def record_now(self, via: str) -> bool:
         """她此刻来过(留言板、信)。出错只记日志,不连累她正在做的事。"""

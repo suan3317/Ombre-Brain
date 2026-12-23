@@ -209,7 +209,7 @@ class TestFeelLifecycle:
 
         all_b = await bm.list_all()
         feel_b = next(b for b in all_b if b["id"] == bid)
-        score = de.calculate_score(feel_b["metadata"])
+        score = de.retention(feel_b["metadata"])
         assert score == 50.0
 
     @pytest.mark.asyncio

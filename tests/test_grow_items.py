@@ -39,9 +39,6 @@ class NoopDecay:
     async def ensure_started(self):
         return None
 
-    def calculate_score(self, meta):
-        return 1.0
-
 
 @pytest.fixture
 def grow_rt(bucket_mgr, monkeypatch):

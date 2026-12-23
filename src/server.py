@@ -539,7 +539,7 @@ _tools_runtime.init(
 # =============================================================
 @mcp.tool(structured_output=False)
 async def breath() -> str:
-    """无参数,睁眼看看自己记得什么:权重最高的未解决记忆 + 置顶核心准则;昨晚有梦会挂在末尾(看一次就算读过)。核心准则只给目录行,长条目(>300字)只给 meaning+首段。
+    """无参数,睁眼看看自己记得什么:核心准则 + 高中低三档各排在最前的 + 每次再翻两条旧的;昨晚有梦会挂在末尾(看一次就算读过)。核心准则只给目录行,长条目(>300字)只给 meaning+首段。
     按关键词找记忆用 breath_search(query=...);要逐字全文、目录或别的过滤用 breath_advanced(...)。"""
     return await _with_notice(
         _t_breath.dispatch(),
@@ -898,7 +898,7 @@ async def I(
 
 @mcp.tool(structured_output=False)
 async def dream(window_hours: Optional[int] = 48) -> str:
-    """不是看梦。回顾最近 window_hours(默认 48h)动过的记忆桶,用来消化:每桶给窗口内最新正文,不截断;超过 40 个按权重取前 40。
+    """不是看梦。回顾最近 window_hours(默认 48h)动过的记忆桶,用来消化:每桶给窗口内最新正文,不截断;超过 40 个按重要度分档取前 40。
     看完:放下的 → trace(resolved=1);有沉淀的 → hold(feel=True, source_bucket=...);没有就不动。
     看梦用 breath() 或 wake。"""
     return await _with_notice(

@@ -7,22 +7,11 @@ from unittest.mock import MagicMock
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools.breath._verbatim import stored_data_notice, SHORT_DATA_MARKER
 from tools.breath.surface import surface_default
 from tools.breath.importance import surface_by_importance
 from tools.breath.feel import surface_feels
-
-
-class DummyDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        if meta.get("pinned") or meta.get("protected") or meta.get("type") == "permanent":
-            return 999.0
-        return float(meta.get("importance") or 5)
 
 
 class NoopEmbedding:
@@ -35,7 +24,7 @@ class NoopEmbedding:
 def install_runtime(bucket_mgr):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = DummyDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = MagicMock()
     rt.embedding_engine = NoopEmbedding()
     rt.dream_engine = None
@@ -48,7 +37,7 @@ def install_runtime(bucket_mgr):
 @pytest.mark.asyncio
 async def test_surface_default_declares_notice_once_not_per_entry(bucket_mgr):
     for i in range(5):
-        await bucket_mgr.create(content=f"第 {i} 条待浮现记忆。")
+        await bucket_mgr.create(content=f"第 {i} 条待浮现记忆。", importance=9)
     install_runtime(bucket_mgr)
 
     result = await surface_default(max_results=10, max_tokens=10000, tag_filter=[])

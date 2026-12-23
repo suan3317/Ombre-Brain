@@ -359,6 +359,7 @@ class _NoopDecay:
 @pytest.mark.asyncio
 async def test_breath_mount_shows_unread_dream_then_marks_read(tmp_path, clean_rt, bucket_mgr):
     from unittest.mock import MagicMock
+    from decay_engine import DecayEngine
     from tools.breath import dispatch
 
     engine = make_engine(tmp_path)
@@ -367,7 +368,7 @@ async def test_breath_mount_shows_unread_dream_then_marks_read(tmp_path, clean_r
 
     clean_rt.config = {"surfacing": {}}
     clean_rt.bucket_mgr = bucket_mgr
-    clean_rt.decay_engine = _NoopDecay()
+    clean_rt.decay_engine = DecayEngine({}, bucket_mgr)
     clean_rt.dream_engine = engine
     clean_rt.dehydrator = None
     clean_rt.embedding_engine = None

@@ -38,8 +38,10 @@ import uuid
 from datetime import date, datetime, timedelta
 
 try:
+    from surface_state import SurfaceState  # type: ignore
     from visit_clock import VisitClock  # type: ignore
 except ImportError:  # pragma: no cover
+    from .surface_state import SurfaceState  # type: ignore
     from .visit_clock import VisitClock  # type: ignore
 
 # 统一错误体系：越界 clamp 时上报 OB-W001/OB-W002（rule.md §11）
@@ -406,8 +408,9 @@ class BucketManager:
         # --- Optional embedding engine for pre-filtering / 可选 embedding 引擎，用于预筛候选集 ---
         self.embedding_engine = embedding_engine
         self.embedding_outbox = None
-        # 衰减修订 v1 段 1:她来过的日子。这一版只走钟,不参与任何排序。
+        # 衰减修订 v1:她来过的日子(记忆按它变老),和默认浮现翻页翻到哪了。
         self.visit_clock = VisitClock(self.base_dir)
+        self.surface_state = SurfaceState(self.base_dir)
         ledger_path = config.get("ledger_path") or os.path.join(
             self.base_dir, "_ledger", "events.jsonl"
         )
@@ -1895,7 +1898,7 @@ class BucketManager:
                 try:
                     post = frontmatter.load(file_path)
                     current_count = float(post.get("activation_count") or 0)  # type: ignore[arg-type]
-                    # Store as float for fractional increments; calculate_score handles it
+                    # Store as float for fractional increments (audit only, never ranked)
                     post["activation_count"] = round(current_count + _RIPPLE_BOOST, 1)
                     _atomic_write_text(file_path, frontmatter.dumps(post))
                     self._cache_bump(

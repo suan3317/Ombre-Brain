@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools.breath.surface import surface_default
 from tools.dream import dispatch as dream_dispatch
 
@@ -17,18 +18,6 @@ class EchoDehydrator:
         return content
 
 
-class DummyDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        if meta.get("pinned") or meta.get("protected") or meta.get("type") == "permanent":
-            return 999.0
-        return float(meta.get("importance") or 5)
-
-
 class EmptyEmbedding:
     enabled = False
 
@@ -39,7 +28,7 @@ class EmptyEmbedding:
 def install_runtime(bucket_mgr, dehydrator):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = DummyDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = dehydrator
     rt.embedding_engine = EmptyEmbedding()
     rt.logger = MagicMock()

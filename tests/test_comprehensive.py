@@ -212,9 +212,7 @@ def bm_config(tmp_path):
         },
         "decay": {
             "lambda": 0.05,
-            "threshold": 0.3,
             "check_interval_hours": 24,
-            "emotion_weights": {"base": 1.0, "arousal_boost": 0.8},
         },
         "embedding": {"enabled": False, "api_key": ""},
     }
@@ -295,20 +293,20 @@ class TestBucketManagerCreate:
 
     @pytest.mark.asyncio
     async def test_unpin_demotes_permanent_to_dynamic(self, bucket_mgr, decay_eng):
-        # 钉选 → update(pinned=True) 自动把桶搬进 permanent/，权重恒 999
+        # 钉选 → update(pinned=True) 自动把桶搬进 permanent/，排序值恒 999
         bid = await bucket_mgr.create(content="一条核心准则")
         await bucket_mgr.update(bid, pinned=True)
         pinned = await bucket_mgr.get(bid)
         assert pinned["metadata"]["type"] == "permanent"
-        assert decay_eng.calculate_score(pinned["metadata"]) == 999.0
+        assert decay_eng.retention(pinned["metadata"]) == 999.0
 
-        # 取消钉选 → 必须降级回 dynamic，权重不再卡 999
+        # 取消钉选 → 必须降级回 dynamic，排序值不再卡 999
         ok = await bucket_mgr.update(bid, pinned=False)
         assert ok
         unpinned = await bucket_mgr.get(bid)
         assert unpinned["metadata"].get("pinned") is False
         assert unpinned["metadata"]["type"] == "dynamic"
-        assert decay_eng.calculate_score(unpinned["metadata"]) != 999.0
+        assert decay_eng.retention(unpinned["metadata"]) != 999.0
 
         # 固化配额应实时释放（不再被这条占用）
         from tools._common import count_pinned
@@ -332,15 +330,14 @@ class TestBucketManagerCreate:
 
         orphan = await bucket_mgr.get(bid)
         assert orphan["metadata"]["type"] == "permanent"
-        assert decay_eng.calculate_score(orphan["metadata"]) == 999.0
+        assert decay_eng.retention(orphan["metadata"]) == 999.0
 
-        stats = await decay_eng.run_decay_cycle()
+        await decay_eng.run_decay_cycle()
 
         healed = await bucket_mgr.get(bid)
-        assert stats["demoted_orphans"] == 0
         assert healed["metadata"]["type"] == "permanent"
         assert healed["metadata"].get("pinned") is False
-        assert decay_eng.calculate_score(healed["metadata"]) == 999.0
+        assert decay_eng.retention(healed["metadata"]) == 999.0
 
     @pytest.mark.asyncio
     async def test_importance_clamped_below_1(self, bucket_mgr):
@@ -685,9 +682,7 @@ def decay_config(tmp_path):
         "buckets_dir": buckets_dir,
         "decay": {
             "lambda": 0.05,
-            "threshold": 0.3,
             "check_interval_hours": 24,
-            "emotion_weights": {"base": 1.0, "arousal_boost": 0.8},
         },
     }
 
@@ -700,246 +695,51 @@ def decay_engine(decay_config):
     return DecayEngine(decay_config, bm)
 
 
-class TestDecayEngineTimeWeight:
-    def test_t0_returns_2_0(self, decay_engine):
-        result = decay_engine._calc_time_weight(0.0)
-        assert abs(result - 2.0) < 0.01
-
-    def test_always_at_least_1_0(self, decay_engine):
-        for days in [0, 1, 7, 30, 365]:
-            assert decay_engine._calc_time_weight(float(days)) >= 1.0
-
-    def test_monotonically_decreasing(self, decay_engine):
-        values = [decay_engine._calc_time_weight(float(d)) for d in range(0, 30)]
-        for i in range(len(values) - 1):
-            assert values[i] >= values[i + 1]
-
-    def test_half_life_approximately_36h(self, decay_engine):
-        # At 36h / 24h ≈ 1.5 days, bonus should be ≈ 0.5 (halfway to floor)
-        # full bonus = 1.0, at t=36h: 1.0 + e^(-1) ≈ 1.368
-        result_36h = decay_engine._calc_time_weight(36.0 / 24.0)
-        expected = 1.0 + math.exp(-1.0)
-        assert abs(result_36h - expected) < 0.01
-
-
-class TestDecayEngineScore:
-    def _base_meta(self):
-        return {
-            "type": "dynamic",
-            "importance": 5,
-            "activation_count": 1,
-            "last_active": datetime.now().isoformat(timespec="seconds"),
-            "arousal": 0.3,
-            "valence": 0.5,
-            "resolved": False,
-        }
+class TestDecayEngineRetention:
+    def test_locked_values(self, decay_engine):
+        for extra in ({"pinned": True}, {"protected": True}, {"type": "permanent"}):
+            assert decay_engine.retention({"importance": 5, **extra}) == 999.0
+        for kind in ("feel", "plan", "letter"):
+            assert decay_engine.retention({"importance": 5, "type": kind}) == 50.0
 
     def test_non_dict_returns_zero(self, decay_engine):
-        assert decay_engine.calculate_score(None) == 0.0
-        assert decay_engine.calculate_score("string") == 0.0
-        assert decay_engine.calculate_score([]) == 0.0
+        for bad in (None, "string", []):
+            assert decay_engine.retention(bad) == 0.0
 
-    def test_pinned_returns_999(self, decay_engine):
-        meta = self._base_meta()
-        meta["pinned"] = True
-        assert decay_engine.calculate_score(meta) == 999.0
-
-    def test_protected_returns_999(self, decay_engine):
-        meta = self._base_meta()
-        meta["protected"] = True
-        assert decay_engine.calculate_score(meta) == 999.0
-
-    def test_permanent_returns_999(self, decay_engine):
-        meta = self._base_meta()
-        meta["type"] = "permanent"
-        assert decay_engine.calculate_score(meta) == 999.0
-
-    def test_feel_returns_50(self, decay_engine):
-        meta = self._base_meta()
-        meta["type"] = "feel"
-        assert decay_engine.calculate_score(meta) == 50.0
-
-    def test_plan_returns_50(self, decay_engine):
-        meta = self._base_meta()
-        meta["type"] = "plan"
-        assert decay_engine.calculate_score(meta) == 50.0
-
-    def test_letter_returns_50(self, decay_engine):
-        meta = self._base_meta()
-        meta["type"] = "letter"
-        assert decay_engine.calculate_score(meta) == 50.0
-
-    def test_score_positive_for_fresh_dynamic(self, decay_engine):
-        meta = self._base_meta()
-        score = decay_engine.calculate_score(meta)
-        assert score > 0.0
-
-    def test_recent_beats_old(self, decay_engine):
-        recent_meta = self._base_meta()
-        old_meta = self._base_meta()
-        old_meta["last_active"] = (datetime.now() - timedelta(days=60)).isoformat()
-        recent_score = decay_engine.calculate_score(recent_meta)
-        old_score = decay_engine.calculate_score(old_meta)
-        assert recent_score > old_score
-
-    def test_higher_importance_scores_higher(self, decay_engine):
-        low_meta = self._base_meta()
-        high_meta = self._base_meta()
-        low_meta["importance"] = 2
-        high_meta["importance"] = 9
-        assert decay_engine.calculate_score(high_meta) > decay_engine.calculate_score(low_meta)
-
-    def test_resolved_only_penalized(self, decay_engine):
-        normal = self._base_meta()
-        resolved = self._base_meta()
-        resolved["resolved"] = True
-        assert decay_engine.calculate_score(resolved) < decay_engine.calculate_score(normal)
-
-    def test_resolved_digested_more_penalized_than_resolved_only(self, decay_engine):
-        resolved_only = self._base_meta()
-        resolved_only["resolved"] = True
-        resolved_digested = self._base_meta()
-        resolved_digested["resolved"] = True
-        resolved_digested["digested"] = True
-        assert (
-            decay_engine.calculate_score(resolved_digested)
-            < decay_engine.calculate_score(resolved_only)
-        )
-
-    def test_high_arousal_unresolved_gets_urgency_boost(self, decay_engine):
-        calm = self._base_meta()
-        calm["arousal"] = 0.3
-        urgent = self._base_meta()
-        urgent["arousal"] = 0.9
-        urgent["resolved"] = False
-        assert decay_engine.calculate_score(urgent) > decay_engine.calculate_score(calm)
-
-    def test_urgency_boost_not_applied_when_resolved(self, decay_engine):
-        urgent_resolved = self._base_meta()
-        urgent_resolved["arousal"] = 0.9
-        urgent_resolved["resolved"] = True
-        calm_unresolved = self._base_meta()
-        calm_unresolved["arousal"] = 0.3
-        # Resolved high-arousal should score lower than calm unresolved
-        # because resolved_factor=0.05 offsets urgency
-        score_urgent_resolved = decay_engine.calculate_score(urgent_resolved)
-        score_calm = decay_engine.calculate_score(calm_unresolved)
-        assert score_urgent_resolved < score_calm
-
-    def test_bad_importance_falls_back(self, decay_engine):
-        meta = self._base_meta()
-        meta["importance"] = "not_a_number"
-        # Should not raise, should use fallback importance
-        score = decay_engine.calculate_score(meta)
-        assert isinstance(score, float)
-        assert score >= 0.0
-
-    def test_bad_last_active_uses_fallback_days(self, decay_engine):
-        meta = self._base_meta()
-        meta["last_active"] = "invalid-date-string"
-        # Should not raise, uses 30-day fallback
-        score = decay_engine.calculate_score(meta)
-        assert isinstance(score, float)
-        assert score >= 0.0
+    def test_bad_importance_and_bad_created_do_not_raise(self, decay_engine):
+        meta = {"type": "dynamic", "importance": "not_a_number", "created": "invalid-date-string"}
+        assert decay_engine.retention(meta) > 0.0
 
 
 class TestDecayEngineRunCycle:
     @pytest.mark.asyncio
-    async def test_run_cycle_returns_stats_dict(self, decay_engine, bucket_mgr):
-        # Give decay_engine a bucket_mgr that has some buckets
-        decay_engine.bucket_mgr = bucket_mgr
-        await bucket_mgr.create(content="cycle test", domain=["测试"])
-        result = await decay_engine.run_decay_cycle()
-        assert "checked" in result
-        assert "archived" in result
-        assert isinstance(result["checked"], int)
-        assert isinstance(result["archived"], int)
-
-    @pytest.mark.asyncio
-    async def test_run_cycle_archives_low_score_bucket(self, decay_engine, bucket_mgr):
+    async def test_run_cycle_touches_nobody(self, bucket_mgr, decay_config):
+        """再低再老也不归档、不结案，旧配置里那几行写着什么都一样。"""
         import frontmatter as fm
-        decay_engine.bucket_mgr = bucket_mgr
-        decay_engine.threshold = 9999.0  # Set threshold very high to force archiving
-        decay_engine.auto_archive_enabled = True
+        from decay_engine import DecayEngine
 
-        bid = await bucket_mgr.create(
-            content="low score bucket", importance=1, domain=["测试"]
-        )
-        # Patch last_active to 100 days ago
-        fpath = bucket_mgr._find_bucket_file(bid)
-        post = fm.load(fpath)
-        post["last_active"] = (datetime.now() - timedelta(days=100)).isoformat()
-        post["activation_count"] = 1
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(fm.dumps(post))
+        decay_config["decay"].update(threshold=9999.0, auto_archive_enabled=True, auto_resolve_enabled=True)
+        engine = DecayEngine(decay_config, bucket_mgr)
+        ids = [
+            await bucket_mgr.create(content="低重要度老桶", importance=1, domain=["测试"]),
+            await bucket_mgr.create(content="坐标", importance=5, domain=["测试"]),
+            await bucket_mgr.create(content="钉着的", pinned=True),
+            await bucket_mgr.create(content="感受", bucket_type="feel"),
+        ]
+        assert (await bucket_mgr.set_anchor(ids[1], True))["ok"]
+        files = [Path(bucket_mgr._find_bucket_file(i)) for i in ids]
+        old = (datetime.now() - timedelta(days=365)).isoformat()
+        for f in files:
+            post = fm.load(f)
+            post["created"] = post["last_active"] = old
+            f.write_text(fm.dumps(post), encoding="utf-8")
+        before = [(f.read_bytes(), f.stat().st_mtime_ns) for f in files]
 
-        result = await decay_engine.run_decay_cycle()
-        assert result["archived"] >= 1
+        stats = await engine.run_decay_cycle()
 
-    @pytest.mark.asyncio
-    async def test_run_cycle_skips_pinned(self, decay_engine, bucket_mgr):
-        decay_engine.bucket_mgr = bucket_mgr
-        decay_engine.threshold = 9999.0  # Force archive anything low
-        decay_engine.auto_archive_enabled = True
-
-        bid = await bucket_mgr.create(content="pinned bucket", pinned=True)
-        await decay_engine.run_decay_cycle()
-        # Pinned bucket should never be archived
-        still_alive = await bucket_mgr.get(bid)
-        assert still_alive is not None
-
-    @pytest.mark.asyncio
-    async def test_run_cycle_skips_anchor_but_archives_equivalent_dynamic(
-        self, decay_engine, bucket_mgr
-    ):
-        import frontmatter as fm
-
-        decay_engine.bucket_mgr = bucket_mgr
-        decay_engine.threshold = 9999.0  # Force archive anything low
-        decay_engine.auto_archive_enabled = True
-
-        anchor_id = await bucket_mgr.create(
-            content="需要长期保留的关系坐标", importance=5, domain=["测试"]
-        )
-        dynamic_id = await bucket_mgr.create(
-            content="同龄的普通动态记忆", importance=5, domain=["测试"]
-        )
-        anchor_result = await bucket_mgr.set_anchor(anchor_id, True)
-        assert anchor_result["ok"] is True
-
-        old_ts = (datetime.now() - timedelta(days=365)).isoformat()
-        for bucket_id in (anchor_id, dynamic_id):
-            fpath = bucket_mgr._find_bucket_file(bucket_id)
-            post = fm.load(fpath)
-            post["last_active"] = old_ts
-            post["activation_count"] = 1
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(fm.dumps(post))
-
-        stats = await decay_engine.run_decay_cycle()
-
-        active_ids = {
-            bucket["id"] for bucket in await bucket_mgr.list_all(include_archive=False)
-        }
-        assert anchor_id in active_ids, "anchor 不应被普通衰减周期自动归档"
-        assert dynamic_id not in active_ids, "普通低分动态桶仍应按既有规则归档"
-        assert stats["archived"] >= 1
-
-    @pytest.mark.asyncio
-    async def test_run_cycle_skips_feel_buckets(self, decay_engine, bucket_mgr):
-        decay_engine.bucket_mgr = bucket_mgr
-        decay_engine.threshold = 9999.0  # Force archive anything
-        decay_engine.auto_archive_enabled = True
-
-        bid = await bucket_mgr.create(content="feel bucket", bucket_type="feel")
-        await decay_engine.run_decay_cycle()
-        # Feel buckets should never be archived
-        fpath = bucket_mgr._find_bucket_file(bid)
-        if fpath is None:
-            # Might be in archive — check
-            archive_files = list(Path(bucket_mgr.archive_dir).rglob("*.md"))
-            # Feel buckets should NOT be in archive
-            assert not any(bid in str(f.stem) for f in archive_files)
+        assert stats["checked"] == 4
+        assert set(stats) == {"checked", "backfilled_embeddings"}
+        assert [(f.read_bytes(), f.stat().st_mtime_ns) for f in files] == before
 
 
 # ===========================================================

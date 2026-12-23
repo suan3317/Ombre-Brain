@@ -10,7 +10,7 @@ tools/breath/importance.py — importance_min 模式
 关键行为：
 - 列出所有非 feel/plan/letter、未主动遗忘、且 importance >= 阈值 的桶
 - tags 过滤同样生效（AND）
-- 按 importance 降序；若高分桶超过 20 条，仍保留阈值档位的最近更新桶
+- 按 importance 降序，同分看上次强信号（没有就创建日）；超过 20 条时每档至少留一条
 - 截到 20 条后逐字返回存储正文，再塞进 max_tokens 预算
 
 不做什么（边界）：
@@ -22,6 +22,7 @@ tools/breath/importance.py — importance_min 模式
 """
 
 from .. import _runtime as rt
+from surface_pool import last_strong_or_created, superseded_tag
 from utils import t as _t
 from ._verbatim import render_stored_bucket, stored_data_notice
 
@@ -44,7 +45,7 @@ def _importance_sort_key(bucket: dict):
     meta = bucket.get("metadata", {}) or {}
     return (
         _importance_of(bucket),
-        str(meta.get("last_active") or meta.get("created") or ""),
+        last_strong_or_created(meta),
         str(bucket.get("id") or ""),
     )
 
@@ -130,7 +131,7 @@ async def surface_by_importance(importance_min: int, max_tokens: int, tag_filter
             imp = b["metadata"].get("importance", 0)
             rendered, entry_tokens = render_stored_bucket(
                 b,
-                f"[importance:{imp}] [bucket_id:{b['id']}]",
+                f"[importance:{imp}] [bucket_id:{b['id']}]{superseded_tag(b)}",
             )
             if token_used + entry_tokens > max_tokens:
                 budget_blocked = True

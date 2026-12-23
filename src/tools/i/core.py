@@ -23,6 +23,8 @@ I 是 OB 的自我感知层：AI 把关于自己的观察写下来（本质/规�
 from typing import Optional
 
 from bucket_manager import format_staleness_warning
+from surface_pool import last_strong_or_created
+
 from .. import _runtime as rt
 from .._common import check_content_size, check_metadata_size
 from utils import t as _t
@@ -112,7 +114,7 @@ async def _read_i(limit: int) -> str:
         return _t("还没有任何自我认知记录。", "No self-knowledge entries yet.")
 
     i_buckets.sort(
-        key=lambda b: b.get("metadata", {}).get("last_active", ""),
+        key=lambda b: last_strong_or_created(b.get("metadata") or {}),
         reverse=True,
     )
     i_buckets = i_buckets[:limit]
@@ -122,7 +124,7 @@ async def _read_i(limit: int) -> str:
         meta = b.get("metadata", {})
         tags = meta.get("tags") or []
         aspect_tag = next((t.replace("aspect:", "") for t in tags if t.startswith("aspect:")), "")
-        ts = (meta.get("last_active") or "")[:10]
+        ts = str(meta.get("created") or "")[:10]
         aspect_label = f"[{aspect_tag}] " if aspect_tag else ""
         text = (b.get("content") or "").strip()
         entry = f"\n{ts} {aspect_label}{b['id']}\n{text}"

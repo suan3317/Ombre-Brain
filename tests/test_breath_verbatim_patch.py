@@ -1,14 +1,18 @@
 import asyncio
 import hashlib
+import tempfile
 from unittest.mock import MagicMock
 
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
+from surface_state import SurfaceState
 from tools.breath import dispatch
 from tools.breath._verbatim import render_stored_bucket
 from tools.breath.importance import surface_by_importance
 from tools.breath.search import surface_search
+from visit_clock import VisitClock
 
 
 class ExplodingDehydrator:
@@ -31,21 +35,14 @@ class ExplodingEmbedding:
         raise AssertionError("exact bucket-id lookup must not call embedding")
 
 
-class NoopDecay:
-    is_running = True
-
-    async def ensure_started(self):
-        return None
-
-    def calculate_score(self, meta):
-        return float(meta.get("importance") or 5)
-
-
 class OrderedBucketManager:
     def __init__(self, buckets):
         self.buckets = list(buckets)
         self.touched = []
         self.search_kwargs = {}
+        home = tempfile.mkdtemp(prefix="ombre-test-")
+        self.visit_clock = VisitClock(home)
+        self.surface_state = SurfaceState(home)
 
     async def search(self, query, **kwargs):
         self.search_kwargs = dict(kwargs)
@@ -61,7 +58,7 @@ class OrderedBucketManager:
 def _install_runtime(bucket_mgr, dehydrator=None):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
-    rt.decay_engine = NoopDecay()
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.dehydrator = dehydrator or ExplodingDehydrator()
     rt.embedding_engine = DisabledEmbedding()
     rt.logger = MagicMock()
@@ -106,7 +103,6 @@ async def test_query_single_bucket_returns_stored_content_exactly(bucket_mgr, mo
     bucket_id = await bucket_mgr.create(content=original, domain=["记忆"], importance=8)
     stored_before = (await bucket_mgr.get(bucket_id))["content"]
     dehydrator = _install_runtime(bucket_mgr)
-    monkeypatch.setattr("tools.breath.search.random.random", lambda: 1.0)
 
     output = await dispatch(
         query="第二场风暴 你只是claude",
@@ -162,7 +158,6 @@ async def test_query_multiple_buckets_return_each_body_exactly(bucket_mgr, monke
     ]
     stored = {bucket_id: (await bucket_mgr.get(bucket_id))["content"] for bucket_id in ids}
     dehydrator = _install_runtime(bucket_mgr)
-    monkeypatch.setattr("tools.breath.search.random.random", lambda: 1.0)
 
     output = await _search("群星校验词")
 
@@ -200,7 +195,6 @@ async def test_token_budget_omits_whole_bucket_instead_of_truncating(monkeypatch
     }
     manager = OrderedBucketManager([first, second])
     dehydrator = _install_runtime(manager)
-    monkeypatch.setattr("tools.breath.search.random.random", lambda: 1.0)
     _, first_cost = render_stored_bucket(first, "[bucket_id:first]")
 
     output = await _search("预算校验", max_tokens=first_cost)
@@ -250,7 +244,6 @@ async def test_filters_and_importance_mode_remain_active(bucket_mgr, monkeypatch
         return await original_search(*args, **kwargs)
 
     monkeypatch.setattr(bucket_mgr, "search", recording_search)
-    monkeypatch.setattr("tools.breath.search.random.random", lambda: 1.0)
 
     query_output = await _search(
         "过滤校验词",

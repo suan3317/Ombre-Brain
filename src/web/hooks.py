@@ -3,7 +3,7 @@
 web/hooks.py — breath 浮现挂载点（HTTP hook）
 ========================================
 
-- /breath-hook：对话开头由外部 hook 拉取，返回应浮现的记忆（pinned + 未解决采样）
+- /breath-hook：对话开头由外部 hook 拉取，返回应浮现的记忆（核心准则 + 主段，和 breath() 同一个次序）
 
 不提供 /dream-hook：dream 按哲学不是义务、不该每次开场自动触发（详见下方端点处注释）。
 
@@ -16,8 +16,9 @@ web/hooks.py — breath 浮现挂载点（HTTP hook）
 
 import hmac
 import os
-import random
 
+from decay_engine import apply_band_quota
+from surface_pool import in_pool, is_core
 
 from . import _shared as sh
 
@@ -105,16 +106,12 @@ def register(mcp) -> None:
             return PlainTextResponse("", status_code=401)
         try:
             all_buckets = await sh.bucket_mgr.list_all(include_archive=False)
-            # pinned
-            pinned = [b for b in all_buckets if b["metadata"].get("pinned") or b["metadata"].get("protected")]
-            # top 2 unresolved by score
-            unresolved = [b for b in all_buckets
-                          if not b["metadata"].get("resolved", False)
-                          and b["metadata"].get("type") not in ("permanent", "feel", "plan", "letter", "self", "i")
-                          and not b["metadata"].get("pinned")
-                          and not b["metadata"].get("protected")
-                          and not b["metadata"].get("dont_surface", False)]
-            scored = sorted(unresolved, key=lambda b: sh.decay_engine.calculate_score(b["metadata"]), reverse=True)
+            # 和 breath() 同一套规则、同一个次序；只是看一眼，不翻页、不记露面
+            pinned = [b for b in all_buckets if is_core(b)]
+            candidates = apply_band_quota(
+                sh.decay_engine.band_ranked([b for b in all_buckets if in_pool(b)]),
+                sh.decay_engine.band_quota,
+            )
 
             parts = []
             token_budget = 10000
@@ -122,16 +119,6 @@ def register(mcp) -> None:
                 summary = await sh.dehydrator.dehydrate(strip_wikilinks(b["content"]), {k: v for k, v in b["metadata"].items() if k != "tags"})
                 parts.append(f"📌 [核心准则] {summary}")
                 token_budget -= count_tokens_approx(summary)
-
-            # Diversity: top-1 fixed + shuffle rest from top-20
-            candidates = list(scored)
-            if len(candidates) > 1:
-                top1 = [candidates[0]]
-                pool = candidates[1:min(20, len(candidates))]
-                random.shuffle(pool)
-                candidates = top1 + pool + candidates[min(20, len(candidates)):]
-            # Hard cap: max 20 surfacing buckets in hook
-            candidates = candidates[:20]
 
             for b in candidates:
                 if token_budget <= 0:

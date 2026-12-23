@@ -7,6 +7,7 @@ web/visits.py — "来过的日子":报到、补记、看钟
                            Bearer token(同 /api/album/ingest),不新增密钥。
 - GET  /api/visits         后台看这家的钟:一共几天、各来源几天、最近几天。
 - POST /api/visits/manual  后台"补记一天",只收日期(给官端用)。
+- POST /api/visits/manual/undo  撤回一天补记,只撤得动来源是"补记"的。
 
 不是 MCP 工具,住户的工具调用走不到这里。规则见 visit_clock.py。
 对外暴露:register(mcp)。
@@ -75,6 +76,25 @@ def register(mcp) -> None:
         try:
             added = clock.record_days([str(body.get("date") or "")], MANUAL, "dashboard")
             return JSONResponse({"ok": True, "added": bool(added), "summary": clock.summary()})
+        except ValueError as exc:
+            return _bad(str(exc))
+        except VisitClockError as exc:
+            return _bad(str(exc), 503)
+
+    @mcp.custom_route("/api/visits/manual/undo", methods=["POST"])
+    async def visits_manual_undo(request: Request) -> Response:
+        err = sh._require_auth(request)
+        if err:
+            return err
+        try:
+            body = await sh._read_json_object(request)
+        except Exception:
+            return _bad("invalid JSON")
+        clock = sh.bucket_mgr.visit_clock
+        try:
+            if not clock.undo_manual(str(body.get("date") or "")):
+                return _bad("这天不是补记的,撤不了", 409)
+            return JSONResponse({"ok": True, "summary": clock.summary()})
         except ValueError as exc:
             return _bad(str(exc))
         except VisitClockError as exc:

@@ -2,6 +2,10 @@ import json
 
 import pytest
 
+from decay_engine import DecayEngine
+from surface_state import SurfaceState
+from visit_clock import VisitClock
+
 from ombrebrain.policy.surfacing import SurfacePolicyVM
 import web.search as web_search
 
@@ -94,11 +98,6 @@ class FakeRequest:
     query_params = {"n": "10"}
 
 
-class FakeDecayEngine:
-    def calculate_score(self, metadata):
-        return float(metadata.get("importance") or 0)
-
-
 class FakeBucketManager:
     async def list_all(self, include_archive=False):
         return [
@@ -127,10 +126,13 @@ class FakeSearchBucketManager:
 
 
 @pytest.mark.asyncio
-async def test_dashboard_breath_filters_with_spontaneous_policy(monkeypatch):
+async def test_dashboard_breath_filters_with_spontaneous_policy(monkeypatch, tmp_path):
     monkeypatch.setattr(web_search.sh, "_require_auth", lambda _request: None)
-    monkeypatch.setattr(web_search.sh, "bucket_mgr", FakeBucketManager(), raising=False)
-    monkeypatch.setattr(web_search.sh, "decay_engine", FakeDecayEngine(), raising=False)
+    manager = FakeBucketManager()
+    manager.visit_clock = VisitClock(str(tmp_path))
+    manager.surface_state = SurfaceState(str(tmp_path))
+    monkeypatch.setattr(web_search.sh, "bucket_mgr", manager, raising=False)
+    monkeypatch.setattr(web_search.sh, "decay_engine", DecayEngine({}, manager), raising=False)
 
     mcp = FakeMCP()
     web_search.register(mcp)

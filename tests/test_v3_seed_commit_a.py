@@ -3,8 +3,8 @@
 
 覆盖范围（施工单 Commit A + 设计定稿推论四）：
 - bucket_manager：set_seed/count_seeds/list_seeds/上限校验/update() 透传。
-- decay_engine：skip-list 排除 seed（不归档、不自动结案）+ calculate_score()
-  的 floor+递减 activity bonus 打分；出厂验收 4a/4b 两式一票否决。
+- decay_engine：seed 停在 floor + 按重要度递减的 activity bonus；
+  出厂验收 4a/4b 两式一票否决。
 - trace_core：seed=0/1 读写、上限拒绝给人话错误。
 - tools/breath/surface.py：seed 从"浮现配额"候选池排除，但不影响 pinned
   核心准则段。
@@ -19,6 +19,7 @@ import frontmatter as fm
 import pytest
 
 import tools._runtime as rt
+from decay_engine import DecayEngine
 from tools._wake_seed import select_seed_buckets
 from tools.trace.core import trace_core
 
@@ -26,6 +27,7 @@ from tools.trace.core import trace_core
 def install_runtime(bucket_mgr):
     rt.config = {"surfacing": {}}
     rt.bucket_mgr = bucket_mgr
+    rt.decay_engine = DecayEngine({}, bucket_mgr)
     rt.logger = MagicMock()
     rt.fire_webhook = None
     rt.mark_op = None
@@ -143,7 +145,7 @@ class TestBucketManagerSeed:
 
 
 # ============================================================
-# decay_engine: skip-list + calculate_score floor/递减
+# decay_engine: floor / 加成递减
 # ============================================================
 def _backdate(bucket_mgr, bucket_id, days_ago, activation_count=1):
     fpath = bucket_mgr._find_bucket_file(bucket_id)
@@ -157,118 +159,54 @@ def _backdate(bucket_mgr, bucket_id, days_ago, activation_count=1):
 
 
 class TestDecayEngineSeed:
-    @pytest.mark.asyncio
-    async def test_run_cycle_skips_seed_but_archives_equivalent_dynamic(self, decay_eng, bucket_mgr):
-        decay_eng.threshold = 9999.0
-        decay_eng.auto_archive_enabled = True
-        seed_id = await bucket_mgr.create(content="老种子", importance=5, domain=["测试"])
-        plain_id = await bucket_mgr.create(content="老普通桶", importance=5, domain=["测试"])
-        await bucket_mgr.set_seed(seed_id, True)
-        _backdate(bucket_mgr, seed_id, 365)
-        _backdate(bucket_mgr, plain_id, 365)
-
-        await decay_eng.run_decay_cycle()
-
-        active_ids = {b["id"] for b in await bucket_mgr.list_all(include_archive=False)}
-        assert seed_id in active_ids, "seed 不应被普通衰减周期自动归档"
-        assert plain_id not in active_ids, "普通低分动态桶仍应按既有规则归档"
-
-    @pytest.mark.asyncio
-    async def test_run_cycle_skips_seed_from_auto_resolve(self, decay_eng, bucket_mgr):
-        decay_eng.auto_resolve_enabled = True
-        seed_id = await bucket_mgr.create(content="低重要度老种子", importance=2, domain=["测试"])
-        await bucket_mgr.set_seed(seed_id, True)
-        _backdate(bucket_mgr, seed_id, 100)
-
-        await decay_eng.run_decay_cycle()
-
-        bucket = await bucket_mgr.get(seed_id)
-        assert bucket["metadata"].get("resolved", False) is False, "seed 不受自动结案(负反馈的一种)影响"
-
-    def test_calculate_score_seed_floor_when_never_touched(self, decay_eng):
+    def test_seed_stays_on_the_floor_however_old(self, decay_eng, every_day):
         meta = {
             "type": "dynamic", "seed": True, "importance": 10,
             "created": (datetime.now() - timedelta(days=500)).isoformat(),
-            "last_active": (datetime.now() - timedelta(days=500)).isoformat(),
-            "activation_count": 1,
         }
-        assert decay_eng.calculate_score(meta) == decay_eng.seed_floor
+        assert decay_eng.rank_value(meta) == decay_eng.seed_floor == 3.0
 
-    def test_calculate_score_seed_bonus_diminishes_at_high_importance(self, decay_eng):
-        # v3 Commit C：activity_bonus 部分改用 last_meaningful_at 新鲜度，
-        # 不再是 activation_count 代理（原断言随 Commit A 过渡实现一起退役，
-        # 见 tests/test_v3_ranking_commit_c.py 的等价新断言）。
-        base = {
-            "type": "dynamic", "seed": True,
-            "created": (datetime.now() - timedelta(days=10)).isoformat(),
-            "last_meaningful_at": datetime.now().isoformat(),
-        }
-        low_importance_score = decay_eng.calculate_score({**base, "importance": 1})
-        high_importance_score = decay_eng.calculate_score({**base, "importance": 10})
+    def test_seed_bonus_diminishes_at_high_importance(self, decay_eng):
+        base = {"type": "dynamic", "seed": True, "last_meaningful_at": datetime.now().isoformat()}
+        bonus = {i: decay_eng.activity_bonus({**base, "importance": i}) for i in (1, 4, 10)}
+        assert bonus[1] == 2.0 and bonus[4] == pytest.approx(2.0 * 6 / 9)
+        assert bonus[10] == 0.0, "宪法推论一：importance=10 时递减系数为 0"
 
-        assert low_importance_score > decay_eng.seed_floor
-        assert high_importance_score == decay_eng.seed_floor, "宪法推论一：importance=10 时递减系数为 0"
-        assert low_importance_score > high_importance_score
+    def test_seed_is_not_a_frozen_constant(self, decay_eng):
+        never = decay_eng.rank_value({"type": "dynamic", "seed": True, "importance": 3})
+        recent = decay_eng.rank_value({
+            "type": "dynamic", "seed": True, "importance": 3, "last_meaningful_at": datetime.now().isoformat(),
+        })
+        assert recent > never
 
-    def test_calculate_score_seed_is_not_a_frozen_constant(self, decay_eng):
-        # 对比 pinned：pinned 恒定 999，seed 应随 last_meaningful_at 新鲜度
-        # 变化（floor 不是冻结）。
-        never_touched = decay_eng.calculate_score(
-            {"type": "dynamic", "seed": True, "importance": 3}
-        )
-        recently_touched = decay_eng.calculate_score(
-            {"type": "dynamic", "seed": True, "importance": 3,
-             "last_meaningful_at": datetime.now().isoformat()}
-        )
-        assert never_touched != recently_touched
-
-    def test_calculate_score_seed_branch_no_longer_references_activation_count(self):
-        """F 附加要求：Commit C 落地双轴时必须整体移除 seed 分支的
-        activation_count 代理路径，这里断言源码层面确实没有残留——不是
-        靠行为断言侧面推测，直接读 _calc_seed_score 的函数体。"""
+    def test_ranking_never_references_activation_count(self, decay_eng):
+        """F 附加要求：不靠行为侧面推测，也直接看排序那几个函数的源码。"""
         import inspect
-        import decay_engine as decay_engine_module
 
-        source = inspect.getsource(decay_engine_module.DecayEngine._calc_seed_score)
-        assert "activation_count" not in source
+        for fn in (DecayEngine.retention, DecayEngine.activity_bonus, DecayEngine.band_ranked):
+            assert "activation_count" not in inspect.getsource(fn)
 
-    def test_calculate_score_pinned_seed_combo_stays_pinned_constant(self, decay_eng):
-        meta = {"type": "dynamic", "pinned": True, "seed": True, "importance": 5}
-        assert decay_eng.calculate_score(meta) == 999.0
-
-    def test_calculate_score_string_seed_false_is_not_treated_as_seed(self, decay_eng):
+    def test_string_seed_false_is_not_treated_as_seed(self, decay_eng, every_day):
         meta = {
             "type": "dynamic", "seed": "false", "importance": 9,
             "created": (datetime.now() - timedelta(days=500)).isoformat(),
-            "last_active": (datetime.now() - timedelta(days=500)).isoformat(),
-            "activation_count": 1,
         }
-        assert decay_eng.calculate_score(meta) != decay_eng.seed_floor
+        assert decay_eng.retention(meta) != decay_eng.seed_floor
 
     # ---- 出厂验收 4a：种子存活（一票否决）----
     @pytest.mark.asyncio
-    async def test_acceptance_4a_seed_survives_full_cycle_and_clamps_to_floor(self, decay_eng, bucket_mgr):
-        decay_eng.threshold = 9999.0  # 逼迫一切非豁免桶归档，制造"迁移前已严重衰减"的对照场景
-        decay_eng.auto_archive_enabled = True
+    async def test_acceptance_4a_seed_survives_full_cycle_and_clamps_to_floor(self, decay_eng, bucket_mgr, every_day):
         seed_id = await bucket_mgr.create(
             content="从未检索、importance=10 的种子", importance=10, domain=["测试"],
         )
         await bucket_mgr.set_seed(seed_id, True)
-        _backdate(bucket_mgr, seed_id, 1000, activation_count=1)  # 从未检索：activation_count 停在创建基线
-        # 对照组：同批一个普通老桶，证明"seed 不归档"不是因为归档流程本身被
-        # 关掉了，而是 seed 的专属豁免。
-        plain_id = await bucket_mgr.create(content="同批的普通老桶", importance=5, domain=["测试"])
-        _backdate(bucket_mgr, plain_id, 1000)
+        _backdate(bucket_mgr, seed_id, 1000, activation_count=1)
+        assert decay_eng.rank_value((await bucket_mgr.get(seed_id))["metadata"]) == decay_eng.seed_floor
 
-        bucket_before = await bucket_mgr.get(seed_id)
-        score_before = decay_eng.calculate_score(bucket_before["metadata"])
-        assert score_before == decay_eng.seed_floor  # clamp 回 floor，不是普通公式算出的接近 0 的衰减值
+        await decay_eng.run_decay_cycle()
 
-        stats = await decay_eng.run_decay_cycle()
-
-        active_ids = {b["id"] for b in await bucket_mgr.list_all(include_archive=False)}
-        assert seed_id in active_ids, "整周期后仍应在活跃池（对应 wake/breath 继承区可达）"
-        assert stats["archived"] >= 1, "同批非 seed 的桶该走的归档流程不受影响（对照组）"
+        seed = next(b for b in await bucket_mgr.list_all(include_archive=False) if b["id"] == seed_id)
+        assert not seed["metadata"].get("resolved")
 
     # ---- 出厂验收 4b：种子资格独立（一票否决）----
     def test_acceptance_4b_low_importance_seed_still_in_inheritance_zone(self):

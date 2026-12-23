@@ -138,10 +138,6 @@ async def test_search_breath_returns_raw_content_without_dehydration(
     )
     install_runtime(bucket_mgr, decay_eng, FailingDehydrator())
 
-    import tools.breath.search as search_mod
-
-    monkeypatch.setattr(search_mod.random, "random", lambda: 1.0)
-
     result = await surface_search(
         query="Candlelit protocol",
         max_results=10,
@@ -162,10 +158,6 @@ async def test_search_breath_returns_raw_content_without_dehydration(
 async def test_search_breath_filters_terminal_states_but_keeps_dont_surface(decay_eng, monkeypatch):
     bucket_mgr = SearchPolicyBucketManager()
     install_search_runtime(bucket_mgr, decay_eng, EchoDehydrator())
-
-    import tools.breath.search as search_mod
-
-    monkeypatch.setattr(search_mod.random, "random", lambda: 1.0)
 
     result = await surface_search(
         query="query",
@@ -221,10 +213,9 @@ async def test_decay_cycle_preserves_explicit_permanent_bucket_without_pinned_fl
     )
 
     decay_eng.auto_archive_enabled = True
-    stats = await decay_eng.run_decay_cycle()
+    await decay_eng.run_decay_cycle()
     bucket = await bucket_mgr.get(permanent_id)
 
-    assert stats["demoted_orphans"] == 0
     assert bucket["metadata"]["type"] == "permanent"
     assert f"{os.sep}permanent{os.sep}" in bucket["path"]
 

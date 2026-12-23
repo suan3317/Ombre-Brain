@@ -103,17 +103,11 @@ dehydration:
   timeout_seconds: 120             # LLM request timeout seconds / LLM 请求超时秒数
 
 # --- Decay parameters / 记忆衰减参数 ---
-# Simulates the Ebbinghaus forgetting curve; auto-archive / auto-resolve are off by default
-# 模拟艾宾浩斯遗忘曲线；自动归档、自动结案默认都不做
+# Memories age only on days the user actually showed up; nothing is ever archived or resolved automatically
+# 记忆按"她来过的日子"变老，不来的日子不算；不会自动归档、不会自动结案
 decay:
-  lambda: 0.05                    # Decay rate / 衰减速率（越大遗忘越快）
-  auto_archive_enabled: false     # Archive buckets scoring below threshold / 低于归档阈值的桶自动归档
-  auto_resolve_enabled: false     # Auto-resolve importance<=4 idle >30 days (never plan/letter) / 重要度≤4、30 天没动的自动标已放下（不碰 plan / letter）
-  threshold: 0.3                  # Archive threshold, only used when auto_archive_enabled / 归档阈值，自动归档打开时才用
-  check_interval_hours: 24        # Check interval (hours) / 衰减检查间隔（小时）
-  emotion_weights:
-    base: 1.0                     # Base weight / 基础权重
-    arousal_boost: 0.8            # Arousal boost coefficient / 唤醒度加成系数
+  lambda: 0.05                    # Decay rate per visit day / 每过一个来过的日子的衰减速率（越大遗忘越快）
+  check_interval_hours: 24        # Embedding self-heal interval (hours) / 补向量的循环间隔（小时）
 
 # --- Dream engine / 梦境系统 ---
 # 夜里没人在场时自己掷骰、抽材料、生成、裁剪、落盘。设计见
@@ -191,18 +185,6 @@ surfacing:
   breath_max_results: 10          # 1-50, hard cap of buckets returned per breath (stage4 slimdown: was 20)
   breath_max_tokens: 20000        # 500-20000, total token cap per breath; must fit up to limits.max_pinned core rules first, then ordinary surfacing
   feel_max_tokens: 6000           # 500-20000, full-text budget for feel history; older feels collapse to one-line summaries
-  # 返修单一号改动三:浮现权重下限。低于这个 decay_engine 分数的桶不进默认
-  # 浮现候选池(breath_search / breath_advanced 的检索路径不受限,想找还是能找到)。
-  # 4 会误伤一批日常桶档(实测过),2.5 是安全值,按需调高。
-  min_weight: 2.5
-  # iter 1.8: weighted sampling for breath surfacing mode（无参数浮现）
-  # 加权采样：从 top_k 候选里按 score**(1/temperature) 抽 sample_k 个，让"想起"带轻微随机性。
-  # 测试 fixture 里默认关 (enabled=false)，保证排序确定。生产可以开。
-  sampling:
-    enabled: false                # true = 启用加权采样；false = 退化为 top1+shuffle 原行为
-    top_k: 5                      # 候选池大小
-    sample_k: 2                   # 抽出几个
-    temperature: 0.7              # >1 更平均、<1 更偏向高分；0.7 是个温和的默认
 
 # 返修单一号改动五：anchor 上限从硬编码改为可配置。
 anchor:
@@ -212,11 +194,7 @@ anchor:
 # 代码里——按需在这里调，重启生效。
 seed:
   max_count: 30                   # seed 桶数量上限。施工单定案：K/F/G 三家本期同用 ≤30
-  floor: 3.0                      # retention() 对 seed 桶的硬下限。比归档阈值(decay.threshold
-                                   # 默认 0.3)高一个数量级，但远低于 feel/plan/letter 的固定分 50——
-                                   # 不会被误判成快归档的桶，也不会在排序里假装成同等活跃的桶
-                                   # （v3 Commit C 起：seed 的 activity_bonus 部分改用下面通用的
-                                   # activity_bonus.* 配置，不再单独有 seed.activity_bonus_scale）
+  floor: 3.0                      # 种子不变老，排序值停在这条线上，最近真被用上过再加一点
 
 # 记忆动力学二期 Commit B：反向匹配两条分界线。设计文档只给了"近逐字"和
 # "模糊语义候选"两个定性描述，没给数字——保守初值，未定稿前不写死。
@@ -227,34 +205,18 @@ reverse_match:
                                    # (默认75)——判定"近逐字"，自动标记候选桶 used_inferred，不加权
   fuzzy_review_min: 40            # 达到此线、未达 near_verbatim_min——判定"模糊语义候选"，只进人工队列
 
-# 记忆动力学二期 Commit C：排序结构（retention + activity_bonus 双轴）。
-# 只服务"排序面"——band 配额浮现、breath 默认浮现排序、检索排序的 band
-# 不可越界约束；归档阈值判定与 Dashboard 活跃度分显示继续用老的
-# decay.*（calculate_score()），本期不切（见 decay_engine.py 顶部说明）。
+# 排序：先按 importance 分三档，档内比 retention（按来过的日子变老）+ activity_bonus（最近强信号）。
+# 规则见 src/decay_engine.py 顶部。默认浮现的主段每档取几条：
 band_quota:
   high: 4                         # importance 8-10。施工单定案 4/4/2，回放数据支持，不是待定参数
   mid: 4                          # importance 6-7（K 家验收指标：中档当月新桶是否可见）
   low: 2                          # importance 1-5
 
 retention:
-  grace_lambda_discount: 0.5      # "止衰宽限"——设计定稿只给了"连续5次未使用→取消止衰"这句结论，
-                                   # 没给机制；CC 实现为衰减率打折，触发负反馈前生效。0.5=打对折，
-                                   # 明显更慢但仍在衰减，不是彻底止住（宪法推论三：任何富者愈富闭环
-                                   # 设计都是错的，不能做成事实上的免死金牌）。未定参数，可调
-  import_cohort_windows: []       # 各家自己的批量导入窗口，实例数据不进默认值。格式示例（K 家）：
-                                   #   import_cohort_windows:
-                                   #     - start: "2026-07-06T02:08:37"
-                                   #       end: "2026-07-06T02:33:32"
-                                   #       exempt: ["2026-07-06T03:15:00", "2026-07-06T03:34:00",
-                                   #                "2026-07-06T03:36:00", "2026-07-02T07:47:46"]
-                                   # 窗口内桶的 retention 年龄基准改按窗口结束时刻算，不按各自(可能
-                                   # 是聚集导入产物、不可信)的 created 算；之后仍正常衰减
+  grace_lambda_discount: 0.5      # importance<6、连续没用上不到 5 次时，衰减速率打对折
 
 activity_bonus:
-  half_life_hours: 72.0           # 比 decay.emotion_weights 那套"新鲜度加成"的 36h 半衰期更慢——
-                                   # activity_bonus 承载"最近一次真正被用上"的分量，不该跟"最近浮现
-                                   # 过"一样快消退。未定参数，可调
-  scale: 2.0                      # 配合 importance 递减（宪法推论一）后，量级跟 retention 轴大致可比
+  scale: 2.0                      # 强信号当天加几分；之后每过一个来过的日子 × e^(-1/3)
 
 # --- Limits / 边界限制（iter 1.6 §5）---
 # Single-bucket size cap and pinned bucket quota. Exceeding either is
