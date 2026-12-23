@@ -12,7 +12,8 @@ tools/r1_extract.py 在副本上导出），在内存里模拟"接下来 60 个�
 用法：
   python tools/r1_decay_replay.py verify  data.json            # 和真引擎逐项对账
   python tools/r1_decay_replay.py run     data.json days.json  # 各步出数(JSON 到 stdout)
-  python tools/r1_decay_replay.py lanes   data.json days.json  # 修订 2:两条道翻页
+  python tools/r1_decay_replay.py lanes   data.json days.json  # 修订 2、3:翻页
+  python tools/r1_decay_replay.py fallout data.json days.json  # 修订 3:新桶掉出主段后等多久
   python tools/r1_decay_replay.py past    snap.json days.json  # 往回截的主段
 days.json: {"<家>": {"A": [...], "A_from": "YYYY-MM-DD"|null, "B": [...]}}，
 一天从早上 7 点切。A_from 之前没有确证，按日历天算；null = 全程没有确证。
@@ -238,6 +239,9 @@ def wake(home, rule, day, rng, rot):
                 out["dormant"].append(r)
                 left -= r["tok_full"]
     if rule.rotate and not blocked:
+        if isinstance(rot, Pages):
+            out["rotate"] = rot.turn(day, {x["id"] for x in main}, left)
+            left -= sum(r["tok_full"] for r in out["rotate"])
         for lane in rot.lanes(day):
             r = lane[0].pick(lane[1], {x["id"] for x in main}, left)
             if r:
@@ -309,6 +313,80 @@ class TwoLanes:
     def shown(self, ids):
         self.hi.shown(ids)
         self.lo.shown(ids)
+
+
+class Page:
+    """一档的翻页:开圈时冻结本档名单(按主段次序);中途掉出主段、名单里没有的接队尾。
+
+    count_main=True:开圈时正在主段的也算进名单(掉下来就不接)——只作对照。"""
+
+    def __init__(self, append, count_main=False):
+        self.append, self.count_main, self.queue, self.members = append, count_main, [], set()
+        self.circles, self.size, self.start = [], 0, 0
+
+    def take(self, pool, busy, left, wake_no):
+        ok = {r["id"]: r for r in pool}
+        self.queue = [i for i in self.queue if i in ok and i not in busy]
+        if self.append and self.members:
+            new = [i for i in ok if i not in self.members and i not in busy]
+            self.queue += new
+            self.members |= set(new)
+        if not self.queue:
+            fresh = [i for i in ok if i not in busy]
+            if not fresh:
+                return None
+            if self.size:
+                self.circles.append((self.size, wake_no - self.start))
+            self.queue, self.members = fresh, set(ok if self.count_main else fresh)
+            self.size, self.start = len(fresh), wake_no
+        return next((ok[i] for i in self.queue if ok[i]["tok_full"] <= left), None)
+
+    def seen(self, ids):
+        self.queue = [i for i in self.queue if i not in ids]
+
+
+class Pages:
+    """修订 3:高档道 + 中低档道(中低 2:1 穿插);没东西可翻的让位;合计至多 2 条。"""
+
+    def __init__(self, append=True, count_main=False):
+        self.p = {b: Page(append, count_main) for b in BANDS}
+        self.n = self.step = 0
+        self.circles, self.size, self.queue = [], 0, []
+
+    def lanes(self, day):
+        return []
+
+    def turn(self, day, main_ids, left):
+        self.n += 1
+        busy, got = set(main_ids), []
+
+        def one(lane):
+            nonlocal left
+            if lane == "high":
+                order = ["high"]
+            else:
+                order = ["low", "mid"] if self.step % 3 == 2 else ["mid", "low"]
+            for b in order:
+                r = self.p[b].take(day["by"][b], busy, left, self.n)
+                if r:
+                    if lane != "high" and b == order[0]:
+                        self.step += 1
+                    busy.add(r["id"])
+                    got.append(r)
+                    left -= r["tok_full"]
+                    return True
+            return False
+
+        a, b = one("high"), one("midlow")
+        if not a and b:
+            one("midlow")
+        elif a and not b:
+            one("high")
+        return got
+
+    def shown(self, ids):
+        for p in self.p.values():
+            p.seen(set(ids))
 
 
 # ---------- 对账 ----------
@@ -428,17 +506,17 @@ def simulate(home, rule, clock, ev, extra=(), runs=RUNS, rot_first="id"):
 OLD_AT = [0]
 
 
-def newcomers():
+def newcomers(until=DAYS):
     rng = random.Random(7)
     out = []
-    for i, t in enumerate(range(1, DAYS + 1, 3)):
+    for i, t in enumerate(range(1, until + 1, 3)):
         out.append(dict(id="%012x" % rng.getrandbits(48), born=t, imp=6 + i % 2))
     return out
 
 
-def make_extra(home):
+def make_extra(home, until=DAYS):
     ex = []
-    for n in newcomers():
+    for n in newcomers(until):
         c = (home.now0 + timedelta(days=n["born"]) - timedelta(minutes=5)).isoformat()
         r = prep(dict(id=n["id"], type="dynamic", importance=n["imp"], arousal=.3, valence=.5, activation_count=0,
                       created=c, last_active=c, last_meaningful_at=None, semantic_unused_streak=0, resolved=False,
@@ -556,7 +634,8 @@ def lanes(data, days, horizon=600):
             cases = {"线上": (Rule("0"), None, make_clock("natural", home.now0, None)),
                      "一个位": (Rule("8", **fin), lambda: Rotation("id"), ev),
                      "两条道": (Rule("9", **fin), lambda: TwoLanes("page"), ev),
-                     "两条道·最老先": (Rule("9o", **fin), lambda: TwoLanes("old"), ev)}
+                     "两条道·最老先": (Rule("9o", **fin), lambda: TwoLanes("old"), ev),
+                     "修订3": (Rule("10", **fin), Pages, ev)}
             for name, (rule, mk, clk) in cases.items():
                 daily = [rank_day(home, rule, clk, t) for t in range(1, DAYS + 1)]
                 cov, tok, tok1, full, dup, nrot, q442, bad = {b: [] for b in BANDS}, [], [], [], 0, [], 0, 0
@@ -585,6 +664,10 @@ def lanes(data, days, horizon=600):
                 if mk:
                     rng, rot, circ, seen = random.Random(1), mk(), {}, set()
                     ls = {"高": rot.hi, "中低": rot.lo} if isinstance(rot, TwoLanes) else {"全": rot}
+                    if isinstance(rot, Pages):
+                        ls = {n: rot.p[b] for n, b in zip("高中低", BANDS) if any(
+                            r["id"] not in {m["id"] for m in wake(home, rule, daily[0], random.Random(1), Pages())["main"]}
+                            for r in daily[0]["by"][b])}
                     pool = None
                     for t in range(1, horizon + 1):
                         day = rank_day(home, rule, clk, t)
@@ -602,9 +685,52 @@ def lanes(data, days, horizon=600):
     return out
 
 
+def fallout(data, days, horizon=500):
+    """每 3 天加一条中档新桶(一直加):前 60 次里来的 20 条,掉出主段后等几次才被翻到。"""
+    out = {}
+    fin = dict(min_weight=0.0, order="engine", cold="none", shape="power", rounded=False, rotate=True,
+               passive=False, superseded_out=True)
+    for h, d in data.items():
+        home = Home(d)
+        ex = make_extra(home, horizon)
+        for ck in ("A", "B"):
+            clk = make_clock(ck, home.now0, days[h])
+            daily = [rank_day(home, Rule("10", **fin), clk, t, ex) for t in range(1, horizon + 1)]
+            for name, mk in (("两条道(上一份)", TwoLanes), ("修订3 不接队尾", lambda: Pages(False)), ("修订3 开圈在主段的也算名单", lambda: Pages(True, True)), ("修订3", Pages)):
+                rng, rot = random.Random(1), mk()
+                inn, drop, back, dup, bad, q442, n2 = {}, {}, {}, 0, 0, 0, []
+                for t, day in enumerate(daily, 1):
+                    o = wake(home, Rule("10", **fin), day, rng, rot)
+                    m = {r["id"] for r in o["main"]}
+                    ro = {r["id"] for r in o["rotate"]}
+                    ids = [r["id"] for k in ("main", "rotate", "chance") for r in o[k]]
+                    dup += len(ids) - len(set(ids))
+                    bad += sum(r["dont_surface"] or r["anchor"] or r["seed"] or bool(r["superseded_by"]) for r in o["main"] + o["rotate"])
+                    q442 += [sum(r["band"] == b for r in o["main"]) for b in BANDS] == [4, 4, 2]
+                    n2.append(len(ro))
+                    for x in ex:
+                        i = x["id"]
+                        if x["born"] > min(t, DAYS):
+                            continue
+                        if i in m:
+                            inn.setdefault(i, t)
+                        elif i not in drop:
+                            drop[i] = t
+                        if i in drop and i in ro:
+                            back.setdefault(i, t)
+                w = {i: back[i] - drop[i] for i in back}
+                left = sum(i not in back for i in drop)
+                stay = [drop[i] - inn[i] for i in drop if i in inn]
+                out[f"{h} {ck} {name}"] = dict(new=sum(x["born"] <= DAYS for x in ex), dropped=len(drop), back=len(back), never=left,
+                                               stay=mr(stay), wait=mr(w.values()), latest_wake=max(back.values(), default=None),
+                                               dup=dup, bad=bad, q442=[q442, len(daily)], rot=mr(n2),
+                                               circles={k: rot.p[b].circles[:3] for k, b in zip("高中低", BANDS)} if isinstance(rot, Pages) else None)
+    return out
+
+
 if __name__ == "__main__":
     mode, args = sys.argv[1], [json.load(open(p, encoding="utf-8")) for p in sys.argv[2:]]
     if mode == "verify":
         verify(*args)
     else:
-        json.dump({"run": run, "past": past, "lanes": lanes}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)
+        json.dump({"run": run, "past": past, "lanes": lanes, "fallout": fallout}[mode](*args), sys.stdout, ensure_ascii=False, indent=1)
