@@ -70,6 +70,7 @@ from tools import plan as _t_plan
 from tools import album as _t_album
 from tools import dream as _t_dream
 from tools import i as _t_i
+from tools import x_read as _t_x
 from tools._common import resolve_citations as _resolve_citations
 
 # --- Load config & init logging / 加载配置 & 初始化日志 ---
@@ -1449,6 +1450,19 @@ async def xhs_read(
     return await _with_notice(
         _xhs_read_impl(url, bool(include_images)),
         op="xhs_read",
+        args={"url": url, "include_images": include_images},
+    )
+
+
+@mcp.tool(structured_output=False)
+async def x_read(
+    url: str,
+    include_images: Optional[bool] = True,
+) -> str:
+    """x_read:读取 X(推特)帖子(read X/Twitter post)。输入帖子链接(x.com、twitter.com、t.co 等),返回作者、时间、正文全文(一串连发给整串)、被引用的帖子、互动数据、评论(至多20条,更多的拿不到)与图片直链(至多9张)。视频只有封面;私密或已删的读不到。include_images=false 只返回文字省 token。免登录。"""
+    return await _with_notice(
+        _t_x.x_read(url, bool(include_images)),
+        op="x_read",
         args={"url": url, "include_images": include_images},
     )
 

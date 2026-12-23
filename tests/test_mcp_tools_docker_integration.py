@@ -48,6 +48,7 @@ EXPECTED_TOOLS = {
     "release",
     "trace",
     "wake",
+    "x_read",
     "xhs_read",
 }
 
