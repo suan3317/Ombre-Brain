@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 
 from bucket_manager import BucketManager
-from bucket_scoring import calc_time_score
 from dehydrator import Dehydrator
 from embedding_engine import EmbeddingEngine
 from import_memory import ImportEngine
@@ -91,7 +90,6 @@ def test_utc_timestamp_is_recent_across_scoring_decay_and_dream():
         "type": "dynamic",
     }
 
-    assert calc_time_score(metadata) > 0.99
     assert visit_day(metadata["last_active"]) == visit_day(datetime.now(timezone.utc))
     assert collect_candidates([{"id": "utc", "metadata": metadata}], 1)[0]["id"] == "utc"
 

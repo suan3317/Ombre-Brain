@@ -97,11 +97,11 @@ def _can_surface_search(bucket: dict) -> bool:
     return _SURFACE_POLICY.evaluate_bucket(bucket, mode="search").allowed
 
 
-async def _record_semantic_recall_streaks(bucket_ids: list) -> None:
+async def _record_semantic_recall_streaks(bucket_ids: list, mark: int | None = None) -> None:
     """v3 Commit B：后台记负反馈 streak，逐条失败不影响其他/不影响响应。"""
     for bucket_id in bucket_ids:
         try:
-            await rt.bucket_mgr.record_semantic_recall_without_use(bucket_id)
+            await rt.bucket_mgr.record_semantic_recall_without_use(bucket_id, mark)
         except Exception as e:
             rt.logger.warning(f"负反馈 streak 记录失败(不影响浮现) bucket={bucket_id}: {e}")
 
@@ -246,7 +246,7 @@ async def surface_search(
     # touch_many（那个是"最近活跃"时间戳，跟负反馈计数是两件事）。只加计数，
     # 不改排序/不影响 breath_search 本身的可达性。
     if semantic_recall_ids:
-        asyncio.create_task(_record_semantic_recall_streaks(semantic_recall_ids))
+        asyncio.create_task(_record_semantic_recall_streaks(semantic_recall_ids, rt.bucket_mgr.recall_mark()))
 
     if not results:
         if budget_blocked:

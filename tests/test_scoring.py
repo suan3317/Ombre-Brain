@@ -10,6 +10,8 @@ import pytest_asyncio
 # ============================================================
 
 import pytest
+
+from tests.conftest import came_every_day
 from datetime import datetime, timedelta
 
 from tests.dataset import DATASET
@@ -91,8 +93,9 @@ class TestSearchScoring:
         assert score == 0.5
 
     def test_time_score_recent_higher(self, bucket_mgr):
-        recent = {"last_active": datetime.now().isoformat()}
-        old = {"last_active": (datetime.now() - timedelta(days=30)).isoformat()}
+        came_every_day(bucket_mgr)
+        recent = {"created": datetime.now().isoformat()}
+        old = {"created": (datetime.now() - timedelta(days=30)).isoformat()}
         assert bucket_mgr._calc_time_score(recent) > bucket_mgr._calc_time_score(old)
 
     @pytest.mark.asyncio

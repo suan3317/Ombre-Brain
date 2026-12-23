@@ -1273,19 +1273,19 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 
 - `topic_score = (name×3 + domain×2.5 + tag×2 + body×content_weight(1.0)) / 100×(3+2.5+2+content_weight)` —— 全部用 `rapidfuzz.fuzz.partial_ratio()`；正文截前 1000 字
 - `emotion_score = max(0, 1 - dist/√2)`，欧氏距离基于 (valence, arousal)；query 不带情感时返回 0.5
-- `time_score = e^(-0.02 × days)` —— 30 天后 ≈ 0.55（B-05 修复值，曾经是 0.1 太快）
+- `time_score = e^(-0.02 × 来过的日子数)` —— 从出生或上次强信号算，取近的；搜到、碰过都不刷新
 - `importance_score = importance / 10`
 
 **阈值与降权**：
 
-- `normalized ≥ fuzzy_threshold(50)` 才进入候选
+- 过线分 = 去掉 time 那一项再归一化，`≥ matching.pass_score(44)` 才进入候选；字面命中、语义 ≥ 0.65 直接放行。时间只管先后，所以记忆变老不会搜不到
 - `resolved=True` 桶通过阈值后，排序分 `× 0.3`（不影响是否被检出，只影响排名）
 
 **多层流程**：
 
 1. domain 预筛（domain_filter 命中的桶；空集合时回退全量）
 2. embedding 评分（如果 `embedding_engine.enabled`，取 top 50 向量近邻；分数注入 Layer 2 的 `semantic` 维度）—— **不再窄化候选集**
-3. 多维加权精排（topic / emotion / time / importance / touch [+ semantic] [+ bm25]）—— BM25 稀疏召回作为 Dim 7（`bm25_index.py`，软依赖未装则该维度 0 分）
+3. 多维加权精排（topic / emotion / time / importance [+ semantic] [+ bm25]）—— BM25 稀疏召回作为 Dim 6（`bm25_index.py`，软依赖未装则该维度 0 分）
 4. 截断到 `limit`
 
 (改动注意：iter 2.1+ 起 embedding 不再用作候选预筛。历史实现把候选集替换成「在 embeddings.db 里的桶」，导致缺失向量的桶在 breath 检索里整体消失，pulse 总数与 breath 命中数对不上。修复后没向量的桶 `semantic_score=0`，仍可凭 topic/emotion/time/importance 命中。现在 Markdown 是唯一写入真源；`bucket_manager.create()/update(content=...)` 落盘后把 id 与正文 hash 投递到 `.embedding_outbox.json`，后台单 worker 负责生成、失败重试和启动对账。`pulse` 会把“排队中”与真正的索引漂移分开显示。)
@@ -1333,7 +1333,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `embedding.api_key` | （继承 dehydration） | 可独立配置 |
 | `decay.lambda` | `0.05` | 每过一个来过的日子的衰减速率 λ |
 | `decay.check_interval_hours` | `24` | 补向量的循环间隔 |
-| `matching.fuzzy_threshold` | `50` | 搜索分下限 |
+| `matching.pass_score` | `44` | 搜得到的最低分，不含时间分；旧的 `fuzzy_threshold` 不再读 |
 | `matching.max_results` | `5` | search() 默认上限（被 breath 覆盖为 20） |
 | `scoring_weights.topic_relevance` | `4.0` | topic 权重 |
 | `scoring_weights.emotion_resonance` | `2.0` | emotion 权重 |
@@ -1497,7 +1497,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | 应该浮现的钉选桶没出现 | `tools/breath/` | 浮现分支的 pinned 过滤；`bucket_mgr.create` 是否写入 `pinned: True` |
 | 钉选桶 importance 不是 10 | `bucket_manager.py` | `create()`（pinned 锁 10）+ `update()`（pinned 重新锁 10） |
 | 检索结果排序看着不对 | `bucket_manager.py` | `search()` Layer 2 + `_calc_topic_score / _calc_emotion_score / _calc_time_score` |
-| 关键词明明在桶名里却没命中 | `bucket_manager.py` | `_calc_topic_score`（rapidfuzz partial_ratio 阈值）+ `fuzzy_threshold` 配置 |
+| 关键词明明在桶名里却没命中 | `bucket_manager.py` | `_calc_topic_score`（rapidfuzz partial_ratio 阈值）+ `pass_score` 配置 |
 | resolved 桶完全搜不到 | `bucket_manager.py` | `search()` 阈值检查应该用 normalized 原始值，× 0.3 只在通过阈值后；旧版 B-01 行为 |
 | 向量搜索没生效 | `embedding_engine.py` + `tools/breath/search.py` | `enabled` 是否为 True；`search_similar_strict` 是否触发降级提示；用 `tools/evaluate_retrieval.py --with-embedding` 对比基线 |
 | 向量后端切换不生效 | `web/config_api.py` | `/api/config` POST 中 embedding.backend 分支必须 `EmbeddingEngine(config)` 完整重建 |
@@ -1523,7 +1523,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 |---|---|---|
 | 桶不见了、怀疑被归档 | `bucket_manager.py` | 只有手动 `archive()` 会归档；查台账 |
 | 某条一直不露面 | `surface_pool.py` / `surface_state.py` | `in_pool()` 看有没有被挡；`_surface_state.json` 看排在队里第几 |
-| 时间涟漪不生效 | `bucket_manager.py` | `_time_ripple` 只加激活次数（+0.3），现在只影响检索，不影响浮现名次 |
+| 时间涟漪不生效 | `bucket_manager.py` | `_time_ripple` 只加激活次数（+0.3），现在只留作记录，不影响任何排序 |
 | 新桶没马上出现 | `decay_engine.py` | 没有插队；新桶年龄 0，按名次排。没进主段的等下一圈翻页 |
 | 桶在 archive/ 里 | `bucket_manager.py` | 没有自动归档，只能是有人手动归档或删除 |
 

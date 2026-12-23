@@ -54,7 +54,7 @@ def test_config(tmp_path):
     return {
         "buckets_dir": buckets_dir,
         "merge_threshold": 75,
-        "matching": {"fuzzy_threshold": 50, "max_results": 10},
+        "matching": {"pass_score": 50, "max_results": 10},
         "wikilink": {"enabled": False},
         # Spec-correct weights (post B-05/B-06/B-07 fix)
         "scoring_weights": {
@@ -95,7 +95,7 @@ def buggy_config(tmp_path):
     return {
         "buckets_dir": buckets_dir,
         "merge_threshold": 75,
-        "matching": {"fuzzy_threshold": 50, "max_results": 10},
+        "matching": {"pass_score": 50, "max_results": 10},
         "wikilink": {"enabled": False},
         # Buggy weights (before B-05/B-06/B-07 fixes)
         "scoring_weights": {

@@ -185,7 +185,7 @@ def load_config(config_path: Optional[str] = None) -> dict:
             "check_interval_hours": 24,
         },
         "matching": {
-            "fuzzy_threshold": 50,
+            "pass_score": 44,
             "max_results": 5,
         },
         "storage": {

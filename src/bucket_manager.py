@@ -39,10 +39,10 @@ from datetime import date, datetime, timedelta
 
 try:
     from surface_state import SurfaceState  # type: ignore
-    from visit_clock import VisitClock  # type: ignore
+    from visit_clock import VisitClock, VisitClockError  # type: ignore
 except ImportError:  # pragma: no cover
     from .surface_state import SurfaceState  # type: ignore
-    from .visit_clock import VisitClock  # type: ignore
+    from .visit_clock import VisitClock, VisitClockError  # type: ignore
 
 # 统一错误体系：越界 clamp 时上报 OB-W001/OB-W002（rule.md §11）
 try:
@@ -104,7 +104,6 @@ from bucket_scoring import (
     calc_topic_score,
     calc_emotion_score,
     calc_time_score,
-    calc_touch_score,
 )
 from ledger_mirror import LedgerMirror
 from ledger_replay import LedgerReplayValidator
@@ -211,11 +210,12 @@ _RIPPLE_BOOST = 0.3        # 唤醒时 activation_count 增量
 
 # --- search 评分 ---
 _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，不窄化候选集）
+_DEFAULT_PASS_SCORE = 44       # 搜得到的最低分（0~100，不含时间分）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _LITERAL_MATCH_BONUS = 25.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
-# topic/emotion/time/touch 四个评分维度的纯函数 + 权重常量已拆到
+# topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
 # bucket_scoring.py（search() 和 _calc_*_score 兼容 wrapper 都从那边导入）。
 
 
@@ -361,7 +361,9 @@ class BucketManager:
         self.feel_dir = os.path.join(self.base_dir, "feel")
         self.plan_dir = os.path.join(self.base_dir, "plans")
         self.letter_dir = os.path.join(self.base_dir, "letters")
-        self.fuzzy_threshold = config.get("matching", {}).get("fuzzy_threshold", 50)
+        # 过线分：文字 + 语义 + 关键词 + 重要度，不含时间（见 search() 里的说明）。
+        # 老配置里的 matching.fuzzy_threshold 是含时间和触碰分的旧线，量纲不同，不再读。
+        self.pass_score = config.get("matching", {}).get("pass_score", _DEFAULT_PASS_SCORE)
         self.max_results = config.get("matching", {}).get("max_results", 5)
 
         # 返修单一号改动五：anchor 上限从硬编码改为可配置。实例属性覆盖下面
@@ -397,10 +399,8 @@ class BucketManager:
         self.w_time = scoring.get("time_proximity", 1.5)
         self.w_importance = scoring.get("importance", 1.0)
         self.content_weight = scoring.get("content_weight", 1.0)  # body×1, per spec
-        # iter 2.1: touch + semantic 两个新维度
-        # touch: 被主动召回越多加分越高（上限 10 次归一化）
+        # iter 2.1: semantic 维度
         # semantic: embedding 余弦相似度（仅 embedding 启用时生效）
-        self.w_touch = scoring.get("touch_weight", 1.0)
         self.w_semantic = scoring.get("semantic_weight", 2.5)
         # BM25: TF-IDF 加权关键词匹配（rank_bm25+jieba，软依赖）
         self.w_bm25 = scoring.get("bm25_weight", 1.5)
@@ -456,6 +456,10 @@ class BucketManager:
         # only (see 5-C's multi-worker note) — a multi-worker deployment would
         # need file-level locking or a real CAS instead.
         self._update_locks: dict[str, asyncio.Lock] = {}
+        # 负反馈计数的先后：每次召回领一个号，清零时记下当时发到几号。后台晚到的
+        # 旧召回号更小，不会盖掉清零。只活在进程里——后台任务也只活在进程里。
+        self._recall_seq = 0
+        self._streak_cleared_at: dict[str, int] = {}
         storage_cfg = config.get("storage", {}) or {}
         try:
             self.external_change_poll_seconds = max(
@@ -1928,7 +1932,7 @@ class BucketManager:
     # Per-dimension scores (normalized to 0~1):
     #   topic     = rapidfuzz weighted match (name/tags/domain/body)
     #   emotion   = 1 - Euclidean distance (query v/a vs bucket v/a)
-    #   time      = e^(-0.02 × days) (recent memories first)
+    #   time      = e^(-0.02 × 来过的日子数)，从出生或上次强信号算，取近的
     #   importance = importance / 10
     # ---------------------------------------------------------
     async def search(
@@ -2059,36 +2063,33 @@ class BucketManager:
                 # Dim 4: importance (direct normalization)
                 importance_score = max(1, min(10, int(meta.get("importance") or 5))) / 10.0
 
-                # Dim 5: touch frequency (召回频率, 0~1) — iter 2.1
-                touch_score = self._calc_touch_score(meta)
-
                 # --- Weighted sum / 加权求和 ---
                 total = (
                     topic_score * self.w_topic
                     + emotion_score * self.w_emotion
-                    + time_score * self.w_time
                     + importance_score * self.w_importance
-                    + touch_score * self.w_touch
                 )
-                weight_sum = (
-                    self.w_topic + self.w_emotion + self.w_time
-                    + self.w_importance + self.w_touch
-                )
-                # Dim 6: semantic similarity — only when embedding is available (iter 2.1)
+                weight_sum = self.w_topic + self.w_emotion + self.w_importance
+                # Dim 5: semantic similarity — only when embedding is available (iter 2.1)
                 # 仅 embedding 可用时加入语义相似度维度；不可用时不影响 weight_sum 平衡
                 semantic_score = vector_scores.get(bucket["id"])
                 if semantic_score is not None:
                     total += semantic_score * self.w_semantic
                     weight_sum += self.w_semantic
-                # Dim 7: BM25 TF-IDF 关键词分（rank_bm25+jieba，软依赖，缺包时 bm25_scores={}）
+                # Dim 6: BM25 TF-IDF 关键词分（rank_bm25+jieba，软依赖，缺包时 bm25_scores={}）
                 if bm25_scores:
                     total += bm25_scores.get(bucket["id"], 0.0) * self.w_bm25
                     weight_sum += self.w_bm25
+                # 过不过线不看时间：她每来一天老记忆的时间分就低一点，掺进来的话，
+                # 线定多少都会慢慢搜不到。时间只管搜到的谁在前。
+                pass_score = (total / weight_sum) * 100 if weight_sum > 0 else 0
+                total += time_score * self.w_time
+                weight_sum += self.w_time
                 # Normalize to 0~100 for readability
                 normalized = (total / weight_sum) * 100 if weight_sum > 0 else 0
 
                 # 字面命中加分 + 召回保障：修复短查询（如 2 字"杭州"）即使正文里有也
-                # 因加权分被各维度稀释到 fuzzy_threshold 以下而整条搜不到。
+                # 因加权分被各维度稀释到过线分以下而整条搜不到。
                 # 用户显式搜的词必须召回，故 literal_hit 直接放行（OR），并给排序加分。
                 if literal_hit:
                     normalized = min(100.0, normalized + _LITERAL_MATCH_BONUS)
@@ -2096,7 +2097,7 @@ class BucketManager:
                 # Threshold check uses raw (pre-penalty) score so resolved buckets
                 # 阈值用原始分数判定，确保 resolved 桶在关键词命中时仍可被搜出
                 # remain reachable by keyword (penalty applied only to ranking).
-                text_match = normalized >= self.fuzzy_threshold or literal_hit
+                text_match = pass_score >= self.pass_score or literal_hit
                 semantic_match = (
                     semantic_score is not None
                     and semantic_score >= _VECTOR_RECALL_THRESHOLD
@@ -2123,7 +2124,7 @@ class BucketManager:
         return scored[:limit]
 
     # ---------------------------------------------------------
-    # 四个评分维度的纯函数实现已拆到 bucket_scoring.py；这里保留同名
+    # 三个评分维度的纯函数实现已拆到 bucket_scoring.py；这里保留同名
     # wrapper 方法 —— 测试和历史调用方一直用 bucket_mgr._calc_xxx_score(...)
     # 这种实例方法写法，wrapper 保持该接口不变，同时让实现本身可独立单测/复用。
     # ---------------------------------------------------------
@@ -2136,10 +2137,18 @@ class BucketManager:
         return calc_emotion_score(q_valence, q_arousal, meta)
 
     def _calc_time_score(self, meta: dict) -> float:
-        return calc_time_score(meta)
-
-    def _calc_touch_score(self, meta: dict) -> float:
-        return calc_touch_score(meta)
+        """从出生或上次强信号到现在，她来过几天，取近的那个。"""
+        ages = []
+        for key in ("created", "last_meaningful_at"):
+            if meta.get(key):
+                try:
+                    ages.append(self.visit_clock.days_after(str(meta[key])))
+                except ValueError:
+                    continue
+                except VisitClockError:
+                    # 日子表读不出来：大家一样，时间这一维等于没有；搜索照常。
+                    return 1.0
+        return calc_time_score(min(ages) if ages else None)
 
     # ---------------------------------------------------------
     # iter 2.0: anchor 系统（坐标系桶，上限默认 24）
@@ -2370,14 +2379,8 @@ class BucketManager:
         bump_active、不直接加权，只把"这条记忆刚刚真的被用上了"这件事记下来，
         供 activity_bonus() 读取。
         """
-        bucket = await self.get(bucket_id)
-        if not bucket:
+        if not await self._clear_streak(bucket_id, last_meaningful_at=now_iso()):
             return
-        meta = bucket.get("metadata", {})
-        updates: dict = {"last_meaningful_at": now_iso()}
-        if int(meta.get("semantic_unused_streak") or 0) != 0:
-            updates["semantic_unused_streak"] = 0
-        await self.update(bucket_id, **updates)
         try:
             self.citation_ledger.append_event(
                 event_type="StrongSignal",
@@ -2394,14 +2397,28 @@ class BucketManager:
         信号之一（设计原话"强信号或 used_inferred 清零"并列陈述两条独立
         清零路径，故这里不调用 record_strong_signal）。
         """
-        bucket = await self.get(bucket_id)
-        if not bucket:
-            return False
-        updates: dict = {"used_inferred": True}
-        meta = bucket.get("metadata", {})
-        if int(meta.get("semantic_unused_streak") or 0) != 0:
-            updates["semantic_unused_streak"] = 0
-        return await self.update(bucket_id, **updates)
+        return await self._clear_streak(bucket_id, used_inferred=True)
+
+    def recall_mark(self) -> int:
+        """这一次召回的号，端回结果的那一刻领；记 streak 时带上。"""
+        self._recall_seq += 1
+        return self._recall_seq
+
+    async def _clear_streak(self, bucket_id: str, **updates) -> bool:
+        """清零，连同 updates 一起写。读和写在同一把锁里，不会漏掉正在写的那次加一。"""
+        cleared_at = self._recall_seq
+        async with self._update_locks.setdefault(bucket_id, asyncio.Lock()):
+            bucket = await self.get(bucket_id)
+            if not bucket:
+                return False
+            if int(bucket.get("metadata", {}).get("semantic_unused_streak") or 0) != 0:
+                updates["semantic_unused_streak"] = 0
+            ok = await self._update_locked(bucket_id, **updates)
+            if ok:
+                self._streak_cleared_at[bucket_id] = max(
+                    cleared_at, self._streak_cleared_at.get(bucket_id, 0)
+                )
+            return ok
 
     async def queue_fuzzy_review_candidate(
         self, bucket_id: str, *, score: float, preview: str
@@ -2427,7 +2444,7 @@ class BucketManager:
         events.sort(key=lambda e: (e.get("payload") or {}).get("at", ""), reverse=True)
         return events[:limit]
 
-    async def record_semantic_recall_without_use(self, bucket_id: str) -> None:
+    async def record_semantic_recall_without_use(self, bucket_id: str, mark: int | None = None) -> None:
         """负反馈记账：一次纯语义召回（vector_match，非关键词/BM25 命中）
         对"还没被用上"的桶记一次 streak。适用范围 importance<6 且非
         pinned/protected/permanent/anchor/seed——重要的、已被保护的桶不该被
@@ -2435,7 +2452,18 @@ class BucketManager:
 
         只计数，不改变检索排序——breath_search 的可达性不受影响；streak
         接进衰减打分是 Commit C 的事。
+
+        mark = 这次召回的号（recall_mark()）；不传就当是此刻的召回。号不晚于上次
+        清零的，说明召回在前、清零在后，不记。
         """
+        if mark is None:
+            mark = self.recall_mark()
+        async with self._update_locks.setdefault(bucket_id, asyncio.Lock()):
+            await self._count_unused_recall(bucket_id, mark)
+
+    async def _count_unused_recall(self, bucket_id: str, mark: int) -> None:
+        if mark <= self._streak_cleared_at.get(bucket_id, 0):
+            return
         bucket = await self.get(bucket_id)
         if not bucket:
             return
@@ -2454,7 +2482,7 @@ class BucketManager:
         ):
             return
         current = int(meta.get("semantic_unused_streak") or 0)
-        await self.update(bucket_id, semantic_unused_streak=current + 1)
+        await self._update_locked(bucket_id, semantic_unused_streak=current + 1)
 
     # ---------------------------------------------------------
     # v3 Commit D: supersede + derived_freshness sidecar

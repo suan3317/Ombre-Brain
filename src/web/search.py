@@ -331,6 +331,9 @@ def register(mcp) -> None:
                         + imp * w["importance"]
                     )
                     normalized = (raw_total / w_sum) * 100 if w_sum > 0 else 0
+                    # 过线不看时间，和 BucketManager.search() 一致
+                    pass_sum = w_sum - w["time"]
+                    pass_score = (raw_total - time_s * w["time"]) / pass_sum * 100 if pass_sum > 0 else 0
                     resolved = meta.get("resolved", False)
                     if resolved:
                         normalized *= 0.3
@@ -351,7 +354,7 @@ def register(mcp) -> None:
                         "weights": w,
                         "raw_total": round(raw_total, 4),
                         "normalized": round(normalized, 2),
-                        "passed_threshold": normalized >= sh.bucket_mgr.fuzzy_threshold,
+                        "passed_threshold": pass_score >= sh.bucket_mgr.pass_score,
                     })
                 except Exception as _score_exc:
                     logger.error(
@@ -367,7 +370,7 @@ def register(mcp) -> None:
                 "valence": q_valence,
                 "arousal": q_arousal,
                 "weights": w,
-                "threshold": sh.bucket_mgr.fuzzy_threshold,
+                "threshold": sh.bucket_mgr.pass_score,
                 "total_candidates": len(results),
                 "passed_count": len(passed),
                 "results": results[:50],  # top 50 for debug

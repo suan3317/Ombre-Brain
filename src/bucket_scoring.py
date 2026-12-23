@@ -4,9 +4,9 @@ bucket_scoring.py — 检索多维评分子函数
 ========================================
 
 从 bucket_manager.py 拆出。BucketManager.search() 用加权多维评分给候选桶
-排序：文本相关性(topic) + 情感共鸣(emotion) + 时间亲近(time) + 触碰频率
-(touch)，这四维是纯函数（只读传入参数 + 本模块常量），不碰文件系统/网络，
-所以独立成模块，方便单测和复用。
+排序：文本相关性(topic) + 情感共鸣(emotion) + 时间亲近(time)。这三维是纯函数
+（只读传入参数 + 本模块常量），不碰文件系统/网络，所以独立成模块，方便单测
+和复用。被搜到过几次、上次什么时候被搜到，都不参与打分。
 
 importance / semantic(embedding) / bm25 三个维度的计算逻辑较短，仍留在
 bucket_manager.search() 内联（importance 是一行归一化，semantic/bm25 依赖
@@ -17,17 +17,15 @@ self.embedding_engine / self._bm25 等实例状态，硬抽出去反而增加耦
 - 不读 bucket 文件、不碰 self.config（topic 分需要的 content_weight 由
   调用方显式传入，不在这里读配置）
 
-对外暴露：calc_topic_score / calc_emotion_score / calc_time_score /
-         calc_touch_score
+对外暴露：calc_topic_score / calc_emotion_score / calc_time_score
 ========================================
 """
 
 import math
-from datetime import datetime
 from typing import Optional
 
 from rapidfuzz import fuzz
-from utils import parse_iso_datetime
+
 
 # --- topic 文本维度权重 ---
 TOPIC_NAME_W = 3.0
@@ -42,10 +40,7 @@ EMOTION_MAX_DIST = math.sqrt(2)  # Russell 理论最大欧氏距离
 
 # --- time 维度 ---
 TIME_DECAY_LAMBDA = 0.02  # e^(-λ*days)，越小 → 起冷起慢
-TIME_FALLBACK_DAYS = 30   # 无可解析 last_active 时的默认天数
-
-# --- touch 维度 ---
-TOUCH_NORMALIZE_CAP = 10.0   # activation_count / 该值，裁到 1.0
+TIME_FALLBACK_DAYS = 30   # 日期读不出时的默认天数
 
 
 # ---------------------------------------------------------
@@ -110,33 +105,14 @@ def calc_emotion_score(
 
 
 # ---------------------------------------------------------
-# Time proximity sub-score:
-# More recent activation → higher score
-# 时间亲近子分：距上次激活越近分越高
+# Time proximity sub-score
+# 时间亲近子分：她来过的日子数得越少，分越高
 # ---------------------------------------------------------
-def calc_time_score(meta: dict) -> float:
+def calc_time_score(days: float | None) -> float:
     """
-    Calculate time proximity score (0~1, more recent = higher).
-    计算时间亲近度。
+    时间亲近度（0~1）。days = 这条记忆出生或上次强信号之后，她来过的日子数，
+    取两个里近的那个；由调用方从 visit_clock 数好传进来。None = 日期读不出。
     """
-    last_active_str = meta.get("last_active", meta.get("created", ""))
-    try:
-        last_active = parse_iso_datetime(last_active_str)
-        days = max(0.0, (datetime.now() - last_active).total_seconds() / 86400)
-    except (ValueError, TypeError):
+    if days is None:
         days = TIME_FALLBACK_DAYS
-    return math.exp(-TIME_DECAY_LAMBDA * days)
-
-
-# ---------------------------------------------------------
-# Touch frequency sub-score (iter 2.1)
-# 触碰频率子分：被主动召回次数越多分越高
-# ---------------------------------------------------------
-def calc_touch_score(meta: dict) -> float:
-    """
-    Calculate touch frequency score (0~1).
-    Normalizes activation_count over 10; capped at 1.0.
-    计算触碰频率得分（0~1），以 10 次为上限归一化。
-    """
-    count = float(meta.get("activation_count") or 0)
-    return min(count / TOUCH_NORMALIZE_CAP, 1.0)
+    return math.exp(-TIME_DECAY_LAMBDA * max(0.0, days))

@@ -25,7 +25,7 @@ def config(tmp_path):
     return {
         "buckets_dir": str(buckets_dir),
         "merge_threshold": 75,
-        "matching": {"fuzzy_threshold": 30, "max_results": 10},
+        "matching": {"pass_score": 30, "max_results": 10},
         "wikilink": {"enabled": False},
         "scoring_weights": {},
         "embedding": {"enabled": False, "api_key": ""},
