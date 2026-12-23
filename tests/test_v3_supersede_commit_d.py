@@ -668,3 +668,35 @@ class TestTraceWritesAllOrNothing:
         out = await trace_core(old, name="第一天：海边")
         assert "name=第一天海边" in out
         assert (await bucket_mgr.get(old))["metadata"]["name"] == "第一天海边"
+
+
+class TestHoldNeverMergesIntoAFullBucket:
+    """并进去会丢感想或附件时，另存一条。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("filled, extra, merges", [
+        ({"meaning": [f"第{n}条" for n in range(50)]}, {"meaning": "新感想"}, False),
+        ({"meaning": [f"第{n}条" for n in range(49)]}, {"meaning": "新感想"}, True),
+        ({"meaning": [f"第{n}条" for n in range(50)]}, {}, True),
+        ({"media": [{"path": f"{n}.png"} for n in range(20)]}, {"media": [{"path": "新.png"}]}, False),
+        ({"media": [{"path": "a.png", "note": "甲"}]}, {"media": [{"path": "a.png", "note": "乙"}]}, False),
+        ({"media": [{"path": "a.png", "note": "甲"}]}, {"media": [{"path": "a.png", "note": "甲"}]}, True),
+    ])
+    async def test_merge_or_new(self, bucket_mgr, filled, extra, merges):
+        from tools._common import merge_or_create
+
+        install_runtime(bucket_mgr)
+        old = await bucket_mgr.create(content="一模一样的话", importance=5, domain=["测试"])
+        await bucket_mgr.update(old, **filled)
+        before = (await bucket_mgr.get(old))["metadata"]
+        got, merged, _ = await merge_or_create(
+            "一模一样的话", [], 5, ["测试"], 0.5, 0.3, raw_merge=True, source_tool="hold", **extra)
+        assert merged is merges and (got == old) is merges
+        meta = (await bucket_mgr.get(got))["metadata"]
+        if "meaning" in extra:
+            assert extra["meaning"] in meta["meaning"]
+        if "media" in extra:
+            assert extra["media"][0] in meta["media"]
+        if not merges:
+            after = (await bucket_mgr.get(old))["metadata"]
+            assert (after.get("meaning"), after.get("media")) == (before.get("meaning"), before.get("media"))

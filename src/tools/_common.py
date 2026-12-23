@@ -531,6 +531,24 @@ def append_plan_change_log(old_history, action: str, **fields) -> list:
     return history
 
 
+def _room_for(meta: dict, meaning: str, media: list | None) -> bool:
+    """并进这条老桶，这次的感想和附件会不会被挤掉。写入层超上限会丢新来的。"""
+    from bucket_manager import _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS
+
+    if meaning:
+        old = meta.get("meaning") or []
+        if (len(old) if isinstance(old, list) else 1) >= _MEANING_LIST_MAX_ITEMS:
+            return False
+    if media:
+        known = {m.get("path"): m for m in (meta.get("media") or []) if isinstance(m, dict)}
+        new = rt.bucket_mgr._normalize_media(media)
+        if any(m["path"] in known and known[m["path"]] != m for m in new):
+            return False  # 同一个文件换了说明：追加会跳过，新说明就丢了
+        if len(known) + sum(m["path"] not in known for m in new) > _MEDIA_MAX_ITEMS:
+            return False
+    return True
+
+
 async def merge_or_create(
     content: str,
     tags: list,
@@ -617,8 +635,10 @@ async def _merge_or_create_inner(
 
     if not test_data and existing and existing[0].get("score", 0) > (rt.config.get("merge_threshold") or 75):
         bucket = existing[0]
-        # --- 不合并到钉选/保护桶 ---
-        if not (bucket["metadata"].get("pinned") or bucket["metadata"].get("protected")):
+        # --- 不合并到钉选/保护桶；老桶放不下这次的感想/附件也不合并，另存一条 ---
+        if not (bucket["metadata"].get("pinned") or bucket["metadata"].get("protected")) and _room_for(
+            bucket["metadata"], meaning, media,
+        ):
             try:
                 if raw_merge or exact_storage_match:
                     # --- 原文拼接合并（hold 路径）---
