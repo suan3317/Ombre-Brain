@@ -221,7 +221,7 @@ _RIPPLE_BOOST = 0.3        # 唤醒时 activation_count 增量
 _VECTOR_TOPK = 50          # embedding 预取 top_k（仅作 semantic 分源，不窄化候选集）
 _DEFAULT_PASS_SCORE = 38       # 搜得到的最低分（0~100，不含时间和重要度）
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
-_RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
+_RESOLVED_RANK_PENALTY = 0.3   # 只在并桶那条道上打折，新东西才不会并进已结案的桶；搜东西不打折
 _TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，同分才看重要度、再看新旧
 # 多词检索的加分 = 上限 × 对上的词占这句话多少^share × 合起来有多指向这一条^pointing（都是 0~1）
 _WORDS_BONUS = 25.0
@@ -464,6 +464,7 @@ class BucketManager:
         self._bm25: "_BM25Index | None" = _BM25Index() if _BM25Index is not None else None
         self._bm25_dirty: bool = True
         self._bm25_rebuilding: bool = False  # Avoid concurrent duplicate rebuilds.
+        self._bm25_task: "asyncio.Task | None" = None
 
         # Active-bucket cache and its on-disk fingerprint are invalidated after writes.
         self._active_cache: "list[dict] | None" = None
@@ -1985,7 +1986,7 @@ class BucketManager:
         query_valence: Optional[float] = None,
         query_arousal: Optional[float] = None,
         vector_scores: Optional[dict[str, float]] = None,
-        semantic_lift: bool = False,
+        explicit: bool = False,
     ) -> list[dict]:
         """
         Multi-dimensional indexed search for memory buckets.
@@ -1993,7 +1994,7 @@ class BucketManager:
 
         domain_filter: pre-filter by domain (None = search all)
         query_valence/arousal: emotion coordinates for resonance scoring
-        semantic_lift: 语义够高的保底过线并加分。搜东西的入口开；拿分数去和并桶线比的不开，
+        explicit: 有人在搜东西。语义够高的保底过线并加分，已结案的不打折。拿分数去和并桶线比的不开，
                        不然意思相近的会被多并。
         """
         if not query or not query.strip():
@@ -2070,7 +2071,15 @@ class BucketManager:
         if self._bm25 is not None:
             if self._bm25_dirty and not self._bm25_rebuilding:
                 self._bm25_rebuilding = True
-                asyncio.create_task(self._rebuild_bm25_async(all_buckets))
+                self._bm25_task = asyncio.create_task(self._rebuild_bm25_async(all_buckets))
+            # 重启后第一次搜，还没有上一版可用：等它建好再答。没有关键词分，
+            # 光靠"字面有点像"会端出一堆库里没有的。
+            building = self._bm25_task
+            if (
+                not self._bm25.ready and building is not None and not building.done()
+                and building.get_loop() is asyncio.get_running_loop()
+            ):
+                await asyncio.shield(building)
             try:
                 bm25_scores = self._bm25.score(query)
                 bm25_on = self._bm25.ready
@@ -2118,7 +2127,7 @@ class BucketManager:
             return bonus_of[found]
 
         lifted: dict[str, float] = {}
-        if semantic_lift:
+        if explicit:
             hits = [b for b in candidates if b["id"] in vector_scores
                     and b.get("metadata", {}).get("type") not in _DEDICATED_TYPES]
             # 整句原样写在哪条里，她要的就是那条，不用猜意思
@@ -2200,12 +2209,12 @@ class BucketManager:
                 # 加在过线判断之后：只靠语义进来的，照旧标成"语义关联"。
                 normalized = min(100.0, normalized + lifted.get(bucket["id"], 0.0))
                 if text_match or semantic_match:
-                    # Resolved buckets get ranking penalty (but still reachable by keyword)
-                    # 已解决的桶仅在排序时降权
-                    if meta.get("resolved", False):
+                    # 搜东西：已结案的照常按对不对题排，只在同分时让没结案的先
+                    resolved = bool(meta.get("resolved", False))
+                    if resolved and not explicit:
                         normalized *= _RESOLVED_RANK_PENALTY
                     bucket["score"] = round(normalized, 2)
-                    ties[bucket["id"]] = (-importance_score, -time_score, bucket["id"])
+                    ties[bucket["id"]] = (resolved, -importance_score, -time_score, bucket["id"])
                     if semantic_match and not text_match:
                         bucket["vector_match"] = True
                     else:
@@ -2237,7 +2246,7 @@ class BucketManager:
     @staticmethod
     def _order_by_relevance(scored: list[dict], ties: dict[str, tuple]) -> list[dict]:
         """相关的在前。和一组里最高的那条相差不到 _TIE_WIDTH 分算同分，
-        同分先看重要度，再看新旧，最后按 id。"""
+        同分先放没结案的，再看重要度、新旧，最后按 id。"""
         ranked = sorted(scored, key=lambda b: b["score"], reverse=True)
         out: list[dict] = []
         while ranked:

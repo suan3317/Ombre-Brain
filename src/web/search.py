@@ -59,7 +59,7 @@ def register(mcp) -> None:
         if query_error:
             return JSONResponse({"error": query_error}, status_code=400)
         try:
-            matches = await sh.bucket_mgr.search(query, limit=10, semantic_lift=True)
+            matches = await sh.bucket_mgr.search(query, limit=10, explicit=True)
             result = []
             for b in matches:
                 if not _SURFACE_POLICY.evaluate_bucket(b, mode="search").allowed:
@@ -313,7 +313,7 @@ def register(mcp) -> None:
             if query.strip():
                 hits = await sh.bucket_mgr.search(
                     query, limit=len(all_buckets), query_valence=q_valence, query_arousal=q_arousal,
-                    semantic_lift=True,
+                    explicit=True,
                 )
                 real = {b["id"]: (n, b["score"]) for n, b in enumerate(hits)}
             w = {
@@ -336,8 +336,6 @@ def register(mcp) -> None:
                     pass_sum = w["topic"] + w["emotion"]
                     normalized = raw_total / pass_sum * 100 if pass_sum > 0 else 0
                     resolved = meta.get("resolved", False)
-                    if resolved:
-                        normalized *= 0.3
                     if bid in real:
                         normalized = real[bid][1]
 

@@ -455,9 +455,79 @@ async def test_debug_page_shows_the_same_order_as_the_real_search(bucket_mgr, mo
     assert data["passed_count"] == len(real)
 
 
+# ---------- 已结案的：不自己浮上来，但搜得到 ----------
+@pytest.mark.asyncio
+async def test_resolved_is_found_by_relevance_and_only_yields_on_a_tie(bucket_mgr):
+    near, far, twin = await _filled(
+        bucket_mgr, ["蓝色陶罐 旧钥匙 门口", "旧钥匙放在桌上", "蓝色陶罐 旧钥匙 门口"])
+    for bid in (near, twin, far):
+        _write(bucket_mgr, bid, name="无题", importance=5, created=_ago(1))
+    _write(bucket_mgr, near, resolved=True, importance=10)
+    bucket_mgr.pass_score = 0
+    assert [i for i, _ in await _ranked(bucket_mgr, "蓝色陶罐 旧钥匙", explicit=True)][:3] == [twin, near, far]
+
+
+@pytest.mark.asyncio
+async def test_merge_path_still_keeps_new_text_out_of_resolved_buckets(bucket_mgr):
+    (bid,) = await _filled(bucket_mgr, ["蓝色陶罐和旧钥匙放在门口的鞋柜上"])
+    text = "蓝色陶罐和旧钥匙放在门口的鞋柜上"
+    before = (await bucket_mgr.search(text, limit=1))[0]["score"]
+    _write(bucket_mgr, bid, resolved=True)
+    after = await bucket_mgr.search(text, limit=1)
+    assert before > 75 > after[0]["score"]
+    assert (await bucket_mgr.search(text, limit=1, explicit=True))[0]["score"] == before
+
+
+@pytest.mark.asyncio
+async def test_resolved_is_labelled_in_search_results(bucket_mgr, monkeypatch):
+    from tools import _runtime as rt
+    from tools.breath import search as breath_search
+
+    done, open_ = await _filled(bucket_mgr, ["蓝色陶罐已经送人了", "蓝色陶罐还在窗台"])
+    _write(bucket_mgr, done, resolved=True)
+    for name, value in (("bucket_mgr", bucket_mgr), ("embedding_engine", None), ("fire_webhook", None)):
+        monkeypatch.setattr(rt, name, value, raising=False)
+
+    async def heads(query):
+        out = await breath_search.surface_search(
+            query=query, max_results=10, max_tokens=9000, domain="", valence=-1, arousal=-1, tag_filter=[])
+        return {b: next(line for line in out.splitlines() if b in line) for b in (done, open_) if b in out}
+
+    found = await heads("蓝色陶罐")
+    assert "已结案" in found[done] and "已结案" not in found[open_]
+    assert "已结案" in (await heads(done))[done]
+
+
+# ---------- 重启后第一次搜：等索引建好，不拿半套分数答 ----------
+@pytest.mark.asyncio
+async def test_first_search_waits_for_the_keyword_index(bucket_mgr, monkeypatch):
+    import time
+
+    await _filled(bucket_mgr, ["外婆的旧收音机", "阳台上的薄荷", "修好的自行车"])
+    build = bucket_mgr._build_bm25_index
+    built = []
+
+    def slow(buckets):
+        time.sleep(0.2)
+        built.append(1)
+        return build(buckets)
+
+    monkeypatch.setattr(bucket_mgr, "_build_bm25_index", slow)
+    bucket_mgr._bm25 = type(bucket_mgr._bm25)()
+    bucket_mgr._bm25_dirty = True
+    first, second = await asyncio.gather(_ranked(bucket_mgr, "旧收音机"), _ranked(bucket_mgr, "旧收音机"))
+    assert bucket_mgr._bm25.ready and built == [1]  # 同时来两个，只建一次，都等
+    assert first == second == await _ranked(bucket_mgr, "旧收音机")
+    # 有上一版可用时不等：写完东西马上搜不该变慢
+    bucket_mgr._bm25_dirty = True
+    await _ranked(bucket_mgr, "旧收音机")
+    assert built == [1]
+    await bucket_mgr._bm25_task
+
+
 # ---------- 语义保底：够高的一定搜得到，库里没有照样空手 ----------
 async def _lift(bucket_mgr, query, scores, **kwargs):
-    kwargs.setdefault("semantic_lift", True)
+    kwargs.setdefault("explicit", True)
     return await bucket_mgr.search(query, limit=50, vector_scores=scores, **kwargs)
 
 
@@ -507,7 +577,7 @@ async def test_semantic_first_beats_common_words(bucket_mgr):
     ids = await _filled(bucket_mgr, ["她小时候没人管，后来一直往家里寄钱", "离开的时候记得联系我"])
     query, scores = "母亲 离开 联系", {ids[0]: 0.66, ids[1]: 0.50}
     bucket_mgr.words_bonus, bucket_mgr.pass_score = 5, 0
-    assert [b["id"] for b in await _lift(bucket_mgr, query, scores, semantic_lift=False)][:2] == ids[::-1]
+    assert [b["id"] for b in await _lift(bucket_mgr, query, scores, explicit=False)][:2] == ids[::-1]
     assert [b["id"] for b in await _lift(bucket_mgr, query, scores)][:2] == ids
 
 

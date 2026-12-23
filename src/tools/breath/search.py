@@ -88,6 +88,13 @@ def _self_tag(bucket: dict) -> str:
     return f" [{_t('自我认知', 'self-knowledge')}]"
 
 
+def _resolved_tag(bucket: dict) -> str:
+    """已结案的不自己浮上来，但搜得到；标一下，别当成还没了的事。"""
+    if not bucket.get("metadata", {}).get("resolved"):
+        return ""
+    return f" [{_t('已结案', 'resolved')}]"
+
+
 async def _record_semantic_recall_streaks(bucket_ids: list, mark: int | None = None) -> None:
     """v3 Commit B：后台记负反馈 streak，逐条失败不影响其他/不影响响应。"""
     for bucket_id in bucket_ids:
@@ -157,7 +164,7 @@ async def surface_search(
         ):
             rendered, entry_tokens = render_stored_bucket(
                 exact_bucket,
-                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]{_self_tag(exact_bucket)}{superseded_tag(exact_bucket)}",
+                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]{_self_tag(exact_bucket)}{_resolved_tag(exact_bucket)}{superseded_tag(exact_bucket)}",
             )
             if entry_tokens > max_tokens:
                 return _budget_notice(0)
@@ -183,7 +190,7 @@ async def surface_search(
             query_valence=q_valence,
             query_arousal=q_arousal,
             vector_scores=vector_scores,
-            semantic_lift=True,
+            explicit=True,
         )
     except Exception as e:
         rt.logger.error(f"Search failed / 检索失败: {e}")
@@ -215,7 +222,7 @@ async def surface_search(
             header = f"[{_t('语义关联', 'semantic match')}] [bucket_id:{bucket_id}]"
         else:
             header = f"[bucket_id:{bucket_id}]"
-        header += _self_tag(bucket)
+        header += _self_tag(bucket) + _resolved_tag(bucket)
         rendered, entry_tokens = render_stored_bucket(bucket, header + superseded_tag(bucket))
         if i and token_used + entry_tokens > max_tokens:
             budget_blocked = True

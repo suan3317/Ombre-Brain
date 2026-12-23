@@ -114,7 +114,7 @@ class FakeSearchRequest:
 
 
 class FakeSearchBucketManager:
-    async def search(self, query, limit=10, semantic_lift=False):
+    async def search(self, query, limit=10, explicit=False):
         assert query == "memory"
         return [
             _bucket(id="visible", name="Visible", importance=8),
