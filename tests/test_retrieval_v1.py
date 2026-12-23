@@ -387,6 +387,24 @@ async def test_two_common_words_do_not_let_half_the_library_in(bucket_mgr):
 
 
 @pytest.mark.asyncio
+async def test_word_bonus_numbers_come_from_config(test_config, bucket_mgr):
+    from bucket_manager import BucketManager
+
+    query = "珊瑚胸针 下雨 量子力学"
+    ids = await _filled(bucket_mgr, ["她把珊瑚胸针别在外套上"])
+
+    async def score(**matching):
+        mgr = BucketManager({**test_config, "matching": {"pass_score": 0, **matching}})
+        mgr._bm25, mgr._bm25_dirty = bucket_mgr._bm25, False
+        return dict(await _ranked(mgr, query))[ids[0]]
+
+    none, first, root = await score(words_bonus=0), await score(), await score(words_bonus=20, words_share_power=0.5)
+    share = (first - none) / 25
+    assert 0 < share < 1 and root - none == pytest.approx(20 * share ** 0.5, abs=0.1)
+    assert await score(words_bonus="乱写", words_share_power=None, words_pointing_power=-1) == first
+
+
+@pytest.mark.asyncio
 async def test_nothing_in_the_library_returns_nothing(bucket_mgr):
     await _library(bucket_mgr)
     assert await _ranked(bucket_mgr, "量子力学 潜水艇") == []

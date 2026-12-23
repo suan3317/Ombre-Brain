@@ -186,6 +186,9 @@ def load_config(config_path: Optional[str] = None) -> dict:
         },
         "matching": {
             "pass_score": 38,
+            "words_bonus": 25,
+            "words_share_power": 1,
+            "words_pointing_power": 2,
             "max_results": 5,
         },
         "storage": {

@@ -214,7 +214,10 @@ _DEFAULT_PASS_SCORE = 38       # 搜得到的最低分（0~100，不含时间和
 _VECTOR_RECALL_THRESHOLD = 0.65  # 纯语义候选进入结果池的最低余弦相似度
 _RESOLVED_RANK_PENALTY = 0.3   # resolved 桶仅在排序时降权
 _TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，同分才看重要度、再看新旧
-_WORDS_BONUS = 25.0            # 多词检索的加分上限：对上的词占这句话多少 × 合起来有多指向这一条
+# 多词检索的加分 = 上限 × 对上的词占这句话多少^share × 合起来有多指向这一条^pointing（都是 0~1）
+_WORDS_BONUS = 25.0
+_WORDS_SHARE_POWER = 1.0       # 0.5 = 开平方：长句子里只对上一个少见词也能多加些
+_WORDS_POINTING_POWER = 2.0
 _LITERAL_MATCH_BONUS = 40.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
 # topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
@@ -367,6 +370,9 @@ class BucketManager:
         # 老配置里的 matching.fuzzy_threshold 是含时间和触碰分的旧线，量纲不同，不再读。
         self.pass_score = config.get("matching", {}).get("pass_score", _DEFAULT_PASS_SCORE)
         self.max_results = config.get("matching", {}).get("max_results", 5)
+        self.words_bonus = self._matching_number("words_bonus", _WORDS_BONUS, high=100.0)
+        self.words_share_power = self._matching_number("words_share_power", _WORDS_SHARE_POWER)
+        self.words_pointing_power = self._matching_number("words_pointing_power", _WORDS_POINTING_POWER)
 
         # 返修单一号改动五：anchor 上限从硬编码改为可配置。实例属性覆盖下面
         # 类属性 ANCHOR_LIMIT 的默认值 24；config 没配就还是 24，行为不变。
@@ -2069,7 +2075,9 @@ class BucketManager:
                 # 只有这一条 = 1，满库都是 = 0
                 pointing = 1.0 if same == 1 else max(0.0, math.log(total / (same + 1)) / math.log(total / 2))
                 share = sum(rarity[w] for w in found) / rarity_sum
-                bonus_of[found] = _WORDS_BONUS * share * pointing ** 2
+                bonus_of[found] = (
+                    self.words_bonus * share ** self.words_share_power * pointing ** self.words_pointing_power
+                )
             return bonus_of[found]
 
         scored = []
@@ -2158,6 +2166,15 @@ class BucketManager:
                 continue
 
         return self._order_by_relevance(scored, ties)[:limit]
+
+    def _matching_number(self, key: str, default: float, high: float = 10.0) -> float:
+        """matching 里的一个数：0 就是 0；空着、写错或超出 0~high 用默认值。"""
+        raw = (self.config.get("matching") or {}).get(key)
+        try:
+            value = default if raw is None or isinstance(raw, bool) else float(raw)
+        except (TypeError, ValueError):
+            return default
+        return value if math.isfinite(value) and 0 <= value <= high else default
 
     @staticmethod
     def _order_by_relevance(scored: list[dict], ties: dict[str, tuple]) -> list[dict]:
