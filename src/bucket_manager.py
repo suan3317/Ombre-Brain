@@ -218,6 +218,14 @@ _TIE_WIDTH = 1.0               # 相关性相差不到这么多分算同分，�
 _WORDS_BONUS = 25.0
 _WORDS_SHARE_POWER = 1.0       # 0.5 = 开平方：长句子里只对上一个少见词也能多加些
 _WORDS_POINTING_POWER = 2.0
+# 语义保底（只在搜东西时用，并桶判断不用）：语义排前几、且语义分到了这条线的，一定搜得到，
+# 并按超出起点多少加分。线是绝对的，库里没有的时候照样空手。这几个数只对现在这个向量模型成立，
+# 换模型要重新量：bge-m3 下库里没有的问法语义第一最高 0.56，该搜到的最低 0.58。
+_SEMANTIC_LIFT_TOP = 3
+_SEMANTIC_LIFT_FLOOR = 0.57
+_SEMANTIC_LIFT_FROM = 0.54
+_SEMANTIC_LIFT_RATE = 120.0    # 语义每高 0.01 加 1.2 分
+_DEDICATED_TYPES = ("feel", "plan", "letter")  # 有自己的入口，不占语义前几名的位子
 _LITERAL_MATCH_BONUS = 40.0    # 查询串原样命中 name/tags/domain/正文时的召回加分（修短查询召回）
 
 # topic/emotion/time 三个评分维度的纯函数 + 权重常量已拆到
@@ -373,6 +381,9 @@ class BucketManager:
         self.words_bonus = self._matching_number("words_bonus", _WORDS_BONUS, high=100.0)
         self.words_share_power = self._matching_number("words_share_power", _WORDS_SHARE_POWER)
         self.words_pointing_power = self._matching_number("words_pointing_power", _WORDS_POINTING_POWER)
+        self.semantic_lift_floor = self._matching_number("semantic_lift_floor", _SEMANTIC_LIFT_FLOOR, high=1.0)
+        self.semantic_lift_from = self._matching_number("semantic_lift_from", _SEMANTIC_LIFT_FROM, high=1.0)
+        self.semantic_lift_rate = self._matching_number("semantic_lift_rate", _SEMANTIC_LIFT_RATE, high=1000.0)
 
         # 返修单一号改动五：anchor 上限从硬编码改为可配置。实例属性覆盖下面
         # 类属性 ANCHOR_LIMIT 的默认值 24；config 没配就还是 24，行为不变。
@@ -1951,6 +1962,7 @@ class BucketManager:
         query_valence: Optional[float] = None,
         query_arousal: Optional[float] = None,
         vector_scores: Optional[dict[str, float]] = None,
+        semantic_lift: bool = False,
     ) -> list[dict]:
         """
         Multi-dimensional indexed search for memory buckets.
@@ -1958,6 +1970,8 @@ class BucketManager:
 
         domain_filter: pre-filter by domain (None = search all)
         query_valence/arousal: emotion coordinates for resonance scoring
+        semantic_lift: 语义够高的保底过线并加分。搜东西的入口开；拿分数去和并桶线比的不开，
+                       不然意思相近的会被多并。
         """
         if not query or not query.strip():
             return []
@@ -2080,6 +2094,20 @@ class BucketManager:
                 )
             return bonus_of[found]
 
+        lifted: dict[str, float] = {}
+        if semantic_lift:
+            hits = [b for b in candidates if b["id"] in vector_scores
+                    and b.get("metadata", {}).get("type") not in _DEDICATED_TYPES]
+            # 整句原样写在哪条里，她要的就是那条，不用猜意思
+            if not any(q_norm in hay_of(b) for b in candidates
+                       if b.get("metadata", {}).get("type") not in _DEDICATED_TYPES):
+                hits.sort(key=lambda b: (-vector_scores[b["id"]], b["id"]))
+                lifted = {
+                    b["id"]: max(0.0, vector_scores[b["id"]] - self.semantic_lift_from) * self.semantic_lift_rate
+                    for b in hits[:_SEMANTIC_LIFT_TOP]
+                    if vector_scores[b["id"]] >= self.semantic_lift_floor
+                }
+
         scored = []
         ties: dict[str, tuple] = {}
         for bucket in candidates:
@@ -2145,7 +2173,9 @@ class BucketManager:
                 semantic_match = (
                     semantic_score is not None
                     and semantic_score >= _VECTOR_RECALL_THRESHOLD
-                )
+                ) or bucket["id"] in lifted
+                # 加在过线判断之后：只靠语义进来的，照旧标成"语义关联"。
+                normalized = min(100.0, normalized + lifted.get(bucket["id"], 0.0))
                 if text_match or semantic_match:
                     # Resolved buckets get ranking penalty (but still reachable by keyword)
                     # 已解决的桶仅在排序时降权

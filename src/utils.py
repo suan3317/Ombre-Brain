@@ -189,6 +189,9 @@ def load_config(config_path: Optional[str] = None) -> dict:
             "words_bonus": 25,
             "words_share_power": 1,
             "words_pointing_power": 2,
+            "semantic_lift_floor": 0.57,
+            "semantic_lift_from": 0.54,
+            "semantic_lift_rate": 120,
             "max_results": 5,
         },
         "storage": {

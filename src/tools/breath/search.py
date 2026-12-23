@@ -19,6 +19,7 @@ tools/breath/search.py — 有 query 的检索模式
 不做什么（边界）：
 - 不返回 feel/plan/letter（专用通道有自己的入口）
 - pinned/protected/permanent 仍可被检索（也是记忆，只是同时在浮现模式置顶）
+- I 写的自我认知搜得到，抬头标"自我认知"；它不进默认浮现、翻页和偶遇
 - dont_surface=True 在检索中保留——主动遗忘只限制无参浮现
 
 对外暴露：surface_search(query, max_results, max_tokens, domain, valence,
@@ -78,6 +79,13 @@ def _bucket_has_tags(meta: dict, tag_filter: list) -> bool:
 
 def _can_surface_search(bucket: dict) -> bool:
     return _SURFACE_POLICY.evaluate_bucket(bucket, mode="search").allowed
+
+
+def _self_tag(bucket: dict) -> str:
+    """自己写的自我认知（I）搜得到，但要让人一眼看出它是哪一类。"""
+    if bucket.get("metadata", {}).get("type") != "i":
+        return ""
+    return f" [{_t('自我认知', 'self-knowledge')}]"
 
 
 async def _record_semantic_recall_streaks(bucket_ids: list, mark: int | None = None) -> None:
@@ -149,7 +157,7 @@ async def surface_search(
         ):
             rendered, entry_tokens = render_stored_bucket(
                 exact_bucket,
-                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]{superseded_tag(exact_bucket)}",
+                f"[exact_bucket_id:true] [bucket_id:{exact_bucket['id']}]{_self_tag(exact_bucket)}{superseded_tag(exact_bucket)}",
             )
             if entry_tokens > max_tokens:
                 return _budget_notice(0)
@@ -175,6 +183,7 @@ async def surface_search(
             query_valence=q_valence,
             query_arousal=q_arousal,
             vector_scores=vector_scores,
+            semantic_lift=True,
         )
     except Exception as e:
         rt.logger.error(f"Search failed / 检索失败: {e}")
@@ -206,6 +215,7 @@ async def surface_search(
             header = f"[{_t('语义关联', 'semantic match')}] [bucket_id:{bucket_id}]"
         else:
             header = f"[bucket_id:{bucket_id}]"
+        header += _self_tag(bucket)
         rendered, entry_tokens = render_stored_bucket(bucket, header + superseded_tag(bucket))
         if i and token_used + entry_tokens > max_tokens:
             budget_blocked = True

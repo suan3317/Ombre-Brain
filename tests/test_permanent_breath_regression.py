@@ -60,6 +60,7 @@ class SearchPolicyBucketManager:
         query_valence=None,
         query_arousal=None,
         vector_scores=None,
+        semantic_lift=False,
     ):
         assert query == "query"
         return list(self.buckets)

@@ -180,6 +180,11 @@ matching:
   words_bonus: 25
   words_share_power: 1            # 0.5 = 开平方（配 words_bonus: 20）
   words_pointing_power: 2
+  # Semantic floor: top-3 semantic hits at or above the floor always pass, plus (score - from) × rate.
+  # 语义前三且够 floor 的一定搜得到，另加 (语义分 - from) × rate 分；只对 bge-m3 量过，换向量模型要重新量；改了要重启
+  semantic_lift_floor: 0.57
+  semantic_lift_from: 0.54
+  semantic_lift_rate: 120
   max_results: 5                  # Max results per search / 单次搜索最多返回条数
 
 # --- Surfacing defaults / 浮现默认参数 ---

@@ -453,3 +453,85 @@ async def test_debug_page_shows_the_same_order_as_the_real_search(bucket_mgr, mo
     shown = [(r["id"], r["normalized"]) for r in data["results"] if r["passed_threshold"]]
     assert real and shown == real == [(r["id"], r["normalized"]) for r in data["results"]][:len(real)]
     assert data["passed_count"] == len(real)
+
+
+# ---------- 语义保底：够高的一定搜得到，库里没有照样空手 ----------
+async def _lift(bucket_mgr, query, scores, **kwargs):
+    kwargs.setdefault("semantic_lift", True)
+    return await bucket_mgr.search(query, limit=50, vector_scores=scores, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_high_enough_top_semantic_hit_always_gets_in(bucket_mgr):
+    ids = await _filled(bucket_mgr, ["外婆的旧收音机", "阳台上的薄荷", "修好的自行车", "晒干的橘子皮"])
+    scores = {ids[0]: 0.60, ids[1]: 0.59, ids[2]: 0.569, ids[3]: 0.55}
+    found = await _lift(bucket_mgr, "量子力学 潜水艇", scores)
+    assert [b["id"] for b in found] == ids[:2]
+    assert all(b["vector_match"] for b in found)  # 只靠意思进来的，照旧标"语义关联"
+    # 线以下的一个都不硬端
+    assert await _lift(bucket_mgr, "量子力学 潜水艇", {i: 0.56 for i in ids}) == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_top_three_get_the_semantic_floor_and_plans_do_not_take_a_seat(bucket_mgr):
+    ids = await _filled(bucket_mgr, ["外婆的旧收音机", "阳台上的薄荷", "修好的自行车", "晒干的橘子皮"])
+    plan = await bucket_mgr.create(content="下周把书架装好", bucket_type="plan", domain=["日常"])
+    scores = {plan: 0.64, **{i: 0.62 - n / 100 for n, i in enumerate(ids)}}
+    assert [b["id"] for b in await _lift(bucket_mgr, "量子力学 潜水艇", scores)] == ids[:3]
+
+
+@pytest.mark.asyncio
+async def test_semantic_first_beats_common_words(bucket_mgr):
+    ids = await _filled(bucket_mgr, ["她小时候没人管，后来一直往家里寄钱", "离开的时候记得联系我"])
+    query, scores = "母亲 离开 联系", {ids[0]: 0.66, ids[1]: 0.50}
+    bucket_mgr.words_bonus, bucket_mgr.pass_score = 5, 0
+    assert [b["id"] for b in await _lift(bucket_mgr, query, scores, semantic_lift=False)][:2] == ids[::-1]
+    assert [b["id"] for b in await _lift(bucket_mgr, query, scores)][:2] == ids
+
+
+@pytest.mark.asyncio
+async def test_exact_words_in_the_library_switch_the_semantic_floor_off(bucket_mgr):
+    ids = await _filled(bucket_mgr, ["她说先忍住", "外婆的旧收音机"])
+    assert [b["id"] for b in await _lift(bucket_mgr, "忍住", {ids[1]: 0.62})] == [ids[0]]
+
+
+@pytest.mark.asyncio
+async def test_merge_scores_never_see_the_semantic_floor(bucket_mgr):
+    """并桶拿 search() 的分和 75 比；默认不开保底，分数一点不变。"""
+    ids = await _filled(bucket_mgr, ["海边散步聊到搬家的事"])
+    scores = {ids[0]: 0.72}
+    plain = (await bucket_mgr.search("海边聊搬家", limit=1, vector_scores=scores))[0]["score"]
+    lifted = (await _lift(bucket_mgr, "海边聊搬家", scores))[0]["score"]
+    assert lifted == pytest.approx(min(100, plain + 120 * 0.18), abs=0.02)
+
+
+@pytest.mark.asyncio
+async def test_self_knowledge_is_searchable_and_labelled_but_never_surfaces(bucket_mgr, monkeypatch):
+    from ombrebrain.policy.surfacing import SurfacePolicyVM
+    from tools import _runtime as rt
+    from tools.breath.search import surface_search
+
+    ids = await _filled(bucket_mgr, ["外婆的旧收音机"])
+    mine = await bucket_mgr.create(content="我读同事的工作记录时会觉得那也是我", bucket_type="i", tags=["__i__"], domain=["self"])
+    await bucket_mgr.update(mine, dont_surface=True)
+
+    class Engine:
+        enabled = True
+
+        async def search_similar_strict(self, query, top_k=10):
+            return [(mine, 0.61), (ids[0], 0.40)]
+
+    async def no_touch(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(rt, "bucket_mgr", bucket_mgr)
+    monkeypatch.setattr(rt, "embedding_engine", Engine())
+    monkeypatch.setattr(rt, "fire_webhook", None)
+    monkeypatch.setattr(bucket_mgr, "touch_many", no_touch)
+    for query in ("交接 切换 感受", mine):
+        text = await surface_search(query, 10, 20000, "", -1, -1, [])
+        line = next(x for x in text.splitlines() if mine in x)
+        assert "[自我认知]" in line and "[自我认知]" not in text.replace(line, "")
+    bucket = await bucket_mgr.get(mine)
+    for mode in ("spontaneous", "dream", "importance"):
+        assert not SurfacePolicyVM.default().evaluate_bucket(bucket, mode=mode).allowed
