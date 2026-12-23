@@ -1398,7 +1398,7 @@ async def _xhs_read_impl(url: str, include_images: bool) -> str:
     comments_n = inter.get("commentCount") or "0"
     image_list = note.get("imageList") or []
 
-    out = [f"📕 {title}"]
+    out = [_t_x.outside_notice("小红书"), f"📕 {title}"]
     line2 = f"👤 {user_name}"
     if time_str:
         line2 += f" · {time_str}"
