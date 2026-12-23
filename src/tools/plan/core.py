@@ -113,6 +113,11 @@ async def plan_create(
     except Exception as e:
         rt.logger.warning(f"plan() dedup scan failed: {e}")
 
+    from .._common import append_plan_change_log
+    # 状态、关联桶和正文同一次落盘；写不进去就整次报错，不会出现"回执说有、桶里没有"。
+    lifecycle = {"status": status, "change_log": append_plan_change_log([], "created", to=status)}
+    if related_bucket.strip():
+        lifecycle["related_bucket"] = related_bucket.strip()
     bucket_id = await rt.bucket_mgr.create(
         content=content.strip(),
         tags=["__plan__"],
@@ -125,16 +130,8 @@ async def plan_create(
         why_remembered=why_remembered,
         weight=weight,
         source_tool="plan",
+        lifecycle=lifecycle,
     )
-    from .._common import append_plan_change_log
-    initial_log = append_plan_change_log([], "created", to=status)
-    update_kwargs = {"status": status, "change_log": initial_log}
-    if related_bucket.strip():
-        update_kwargs["related_bucket"] = related_bucket.strip()
-    try:
-        await rt.bucket_mgr.update(bucket_id, **update_kwargs)
-    except Exception as e:
-        rt.logger.warning(f"plan() failed to set status/related: {e}")
     # 注意：bucket_mgr.create() 已在 content 落盘后投递 embedding outbox
     # 向量，这里不需要也不应该重复调用 generate_and_store（见 hold/feel.py 同类注释）。
     return f"📋plan→{bucket_id} [{status}]"
@@ -210,7 +207,7 @@ async def letter_write(
     if date.strip():
         extra_meta["letter_date"] = date.strip()
 
-    # 锁元数据随 create 原子落盘（bucket_manager 只对 letter 类型接受这组参数），
+    # 署名、标题、日期和锁都随 create 原子落盘（bucket_manager 只对 letter 类型接受这组参数），
     # 不走 create→update 的窗口：并发读或向量检索可能在窗口里看到裸正文。
     bucket_id = await rt.bucket_mgr.create(
         content=content.strip(),
@@ -226,11 +223,8 @@ async def letter_write(
         unlock_date=normalized_unlock,
         locked_by="ai",
         writer_name=writer_name,
+        lifecycle=extra_meta,
     )
-    try:
-        await rt.bucket_mgr.update(bucket_id, **extra_meta)
-    except Exception as e:
-        rt.logger.warning(f"letter_write update meta failed: {e}")
     # 注意：bucket_mgr.create() 已在 content 落盘后投递 embedding outbox
     # 向量，这里不需要也不应该重复调用 generate_and_store。
     if normalized_lock != "none":

@@ -5,17 +5,15 @@ tools/_common.py — 跨工具共享的辅助逻辑
 
 这个文件收纳被多个工具同时复用的、与具体工具语义无关的小工具：
 配额检查（单桶字节上限 / pinned 数量上限）、合并或新建（hold/grow 共用）、
-新桶疑似重复扫描、新事件触发的 plan 自动闭环判定。
+新桶疑似重复扫描。
 
 关键行为：
 - check_content_size / check_pinned_quota：读取 config.limits，超限返回中文提示串
-- merge_or_create：先用语义检索找近似桶；超过阈值则合并（hold 用原文拼接，
-  grow 用 LLM 压缩），否则新建；写完投递 embedding 队列并刷新脱水缓存
+- merge_or_create：先用语义检索找近似桶；超过阈值则把新原文
+  接在老桶后面，否则新建；老桶没写成也新建；写完投递 embedding 队列并刷新脱水缓存
 - iter 2.0：merge_or_create 接受 ``source_tool`` / ``grow_batch_id``，
   新建时写入 frontmatter；合并时不动原桶 source_tool，只追加 ``last_merged_by``
 - check_duplicate_for：fire-and-forget 标记疑似重复对（不自动合并）
-- check_plan_resolution：fire-and-forget 用向量预筛 + LLM 保守判断
-  来把已完成的 active plan 标为 resolved
 
 不做什么（边界）：
 - 不持有任何全局对象，所有依赖都从 _runtime 取
@@ -23,7 +21,7 @@ tools/_common.py — 跨工具共享的辅助逻辑
 
 对外暴露：limits_cfg / max_bucket_bytes / max_pinned / check_content_size /
          count_pinned / check_pinned_quota / merge_or_create /
-         check_duplicate_for / check_plan_resolution
+         check_duplicate_for
 ========================================
 """
 
@@ -78,17 +76,9 @@ _HIGH_IMP_DEGRADE_TO = 8               # 超限时自动降到的 importance
 # --- pinned 软阈值 ---
 _PINNED_SOFT_GAP = 2                   # “软阈值 = cap - GAP”；cap=20 → soft=18
 
-# --- check_duplicate_for / check_plan_resolution ---
+# --- check_duplicate_for ---
 _DUP_DEFAULT_THRESHOLD = 0.95          # 向量相似 >= 该值 → 标为疑似重复
 _DUP_TOPK = 10                         # 检索前 N 个候选以判重复
-_PLAN_VECTOR_TOPK = 20                 # plan 判定的向量预筛范围
-_PLAN_VECTOR_THRESHOLD = 0.7           # 超过才交给 LLM 判定是否已完成
-_PLAN_LLM_CONFIDENCE_MIN = 0.7         # LLM judgement.confidence 下限
-_PLAN_FALLBACK_CAP = 10                # 无向量时直接送 LLM 的 plan 上限（防止过多 LLM 调用）
-
-# --- 字段截断长度（下游存储 / 日志可读性）---
-_RESOLUTION_REASON_MAX = 200           # 写入桶 frontmatter 的理由上限
-_LOG_REASON_PREVIEW = 60               # 日志里预览的理由长度
 
 # --- content lock 哈希 key 长度 ---
 _CONTENT_LOCK_KEY_HEX = 16             # 64 bit 空间，碰撞概率徽不足道
@@ -531,7 +521,7 @@ def append_plan_change_log(old_history, action: str, **fields) -> list:
     return history
 
 
-def _room_for(meta: dict, meaning: str, media: list | None) -> bool:
+def _room_for(meta: dict, meaning: str, media: list | None, why: str = "") -> bool:
     """并进这条老桶，这次的感想和附件会不会被挤掉。写入层超上限会丢新来的。"""
     from bucket_manager import _MEANING_LIST_MAX_ITEMS, _MEDIA_MAX_ITEMS
 
@@ -539,6 +529,9 @@ def _room_for(meta: dict, meaning: str, media: list | None) -> bool:
         old = meta.get("meaning") or []
         if (len(old) if isinstance(old, list) else 1) >= _MEANING_LIST_MAX_ITEMS:
             return False
+    old_why = str(meta.get("why_remembered") or "").strip()
+    if why.strip() and old_why and old_why != why.strip():
+        return False  # 理由只有一格，写进去就把老的盖了
     if media:
         known = {m.get("path"): m for m in (meta.get("media") or []) if isinstance(m, dict)}
         new = rt.bucket_mgr._normalize_media(media)
@@ -568,8 +561,9 @@ async def merge_or_create(
     """
     检查是否有相似桶可合并，有则合并，无则新建。返回 (桶ID或名称, 是否合并, embed警告信息)。
 
-    raw_merge=True (hold)：原文追加，不调 LLM 压缩。
-    raw_merge=False (grow)：LLM 压缩老+新内容。
+    合并一律把新原文接在老原文后面，不调 LLM。（grow 从前会把新旧各看前 2000 字
+    压成一段盖掉老桶，老桶后半截就没了。）老桶在写入那一刻找不到、或写不进去，就
+    新建一条，绝不报"合并"却哪儿都没写。raw_merge 只还决定 hold 的 embedding 降级。
 
     iter 2.0 来源追踪：
     - source_tool: "hold" | "grow"，作为新建桶的 source_tool 写入；
@@ -593,6 +587,76 @@ async def merge_or_create(
         )
 
 
+_merge_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _merge_into(
+    bucket_id: str, *, content: str, tags: list, importance: int, domain: list, valence: float, arousal: float,
+    raw_merge: bool, why_remembered: str, source_tool: str, meaning: str, media: list | None,
+) -> bool:
+    """把新原文接到老桶后面。真的写进去了才返回 True；False = 不该并或没写成，由调用方新建。
+
+    同一个老桶一次只接一条，而且接之前重读一遍：两条不同的内容同时要并进来时，
+    后到的接在先到的后面，不会拿旧正文把先到的那段盖掉。
+    """
+    async with _merge_locks.setdefault(bucket_id, asyncio.Lock()):
+        bucket = await rt.bucket_mgr.get(bucket_id)
+        if not bucket:
+            rt.logger.warning(f"merge target {bucket_id} is gone, creating new / 要并进的老桶不在了，新建")
+            return False
+        meta = bucket["metadata"]
+        # --- 不合并到钉选/保护桶；老桶放不下这次的感想/附件/理由也不合并，另存一条 ---
+        if meta.get("type") in ("feel", "plan", "letter", "i"):
+            return False  # 信、计划、感受、自我认知各是各的，不往里接事件
+        if meta.get("pinned") or meta.get("protected") or not _room_for(meta, meaning, media, why_remembered):
+            return False
+        old_text = bucket["content"].rstrip()
+        new_text = content.strip()
+        if new_text and new_text not in old_text:
+            merged = f"{old_text}\n\n---\n{new_text}" if old_text else new_text
+        else:
+            merged = old_text or new_text
+        old_v = meta.get("valence") or 0.5
+        old_a = meta.get("arousal") or 0.3
+        update_kwargs = dict(
+            content=merged,
+            tags=list(set((meta.get("tags") or []) + tags)),
+            importance=max(meta.get("importance") or 5, importance),
+            domain=list(set((meta.get("domain") or []) + domain)),
+            valence=round((old_v + valence) / 2, 2) if 0 <= valence <= 1 else old_v,
+            arousal=round((old_a + arousal) / 2, 2) if 0 <= arousal <= 1 else old_a,
+        )
+        # iter 2.0：合并时记录「最后一次合并由谁触发」，不动原桶的 source_tool。
+        # 这样 dashboard 既能看到桶最初由谁创建，也能看到最近一次合并的来源。
+        if source_tool:
+            update_kwargs["last_merged_by"] = source_tool
+        # Miss: 合并到老桶时，meaning 追加一条（不覆盖已有列表），media 追加引用。
+        if meaning:
+            update_kwargs["meaning_append"] = meaning
+        if media:
+            update_kwargs["media_append"] = media
+        if why_remembered.strip():
+            update_kwargs["why_remembered"] = why_remembered
+        written = await rt.bucket_mgr.update(
+            bucket_id,
+            allow_embedding_fallback=(raw_merge and source_tool == "hold"),
+            # 合并 = 写入了一件新的当下事件 → 视作一次真实激活，
+            # 刷新 last_active 并累加 activation_count（否则合并后的记忆
+            # 时间会停在旧桶创建时刻，反而更失真）。
+            bump_active=True,
+            **update_kwargs,
+        )
+    if not written:
+        rt.logger.warning(f"merge target {bucket_id} could not be written, creating new / 老桶没写进去，新建")
+        return False
+    # --- 旧 content 的脱水缓存失效，让 breath 拿到合并后的新文本 ---
+    try:
+        rt.dehydrator.invalidate_cache(bucket["content"])
+    except Exception:
+        pass
+    return True
+
+
 async def _merge_or_create_inner(
     content: str,
     tags: list,
@@ -610,7 +674,6 @@ async def _merge_or_create_inner(
     test_data: bool = False,
 ) -> Tuple[str, bool, str]:
     """实际的 search→merge/create 逻辑，由 merge_or_create 在 Lock 保护下调用。"""
-    exact_storage_match = False
     try:
         existing = await rt.bucket_mgr.search(content, limit=1, domain_filter=domain or None)
     except Exception as e:
@@ -631,69 +694,23 @@ async def _merge_or_create_inner(
                 exact = dict(exact)
                 exact["score"] = float("inf")
                 existing = [exact]
-                exact_storage_match = True
 
     if not test_data and existing and existing[0].get("score", 0) > (rt.config.get("merge_threshold") or 75):
-        bucket = existing[0]
-        # --- 不合并到钉选/保护桶；老桶放不下这次的感想/附件也不合并，另存一条 ---
-        if not (bucket["metadata"].get("pinned") or bucket["metadata"].get("protected")) and _room_for(
-            bucket["metadata"], meaning, media,
-        ):
-            try:
-                if raw_merge or exact_storage_match:
-                    # --- 原文拼接合并（hold 路径）---
-                    old_text = bucket["content"].rstrip()
-                    new_text = content.strip()
-                    if new_text and new_text not in old_text:
-                        merged = f"{old_text}\n\n---\n{new_text}" if old_text else new_text
-                    else:
-                        merged = old_text or new_text
-                else:
-                    # --- LLM 压缩合并（grow 路径）---
-                    merged = await rt.dehydrator.merge(bucket["content"], content)
-                old_v = bucket["metadata"].get("valence") or 0.5
-                old_a = bucket["metadata"].get("arousal") or 0.3
-                merged_valence = round((old_v + valence) / 2, 2) if 0 <= valence <= 1 else old_v
-                merged_arousal = round((old_a + arousal) / 2, 2) if 0 <= arousal <= 1 else old_a
-                update_kwargs = dict(
-                    content=merged,
-                    tags=list(set((bucket["metadata"].get("tags") or []) + tags)),
-                    importance=max(bucket["metadata"].get("importance") or 5, importance),
-                    domain=list(set((bucket["metadata"].get("domain") or []) + domain)),
-                    valence=merged_valence,
-                    arousal=merged_arousal,
-                )
-                # iter 2.0：合并时记录「最后一次合并由谁触发」，不动原桶的 source_tool。
-                # 这样 dashboard 既能看到桶最初由谁创建，也能看到最近一次合并的来源。
-                if source_tool:
-                    update_kwargs["last_merged_by"] = source_tool
-                # Miss: 合并到老桶时，meaning 追加一条（不覆盖已有列表），media 追加引用。
-                if meaning:
-                    update_kwargs["meaning_append"] = meaning
-                if media:
-                    update_kwargs["media_append"] = media
-                await rt.bucket_mgr.update(
-                    bucket["id"],
-                    allow_embedding_fallback=(raw_merge and source_tool == "hold"),
-                    # 合并 = 写入了一件新的当下事件 → 视作一次真实激活，
-                    # 刷新 last_active 并累加 activation_count（否则合并后的记忆
-                    # 时间会停在旧桶创建时刻，反而更失真）。
-                    bump_active=True,
-                    **update_kwargs,
-                )
-                # --- 旧 content 的脱水缓存失效，让 breath 拿到合并后的新文本 ---
-                try:
-                    rt.dehydrator.invalidate_cache(bucket["content"])
-                except Exception:
-                    pass
-                rt.logger.info(
-                    f"op=merge_or_create phase=branch branch=merge bucket_id={bucket['id']} "
-                    f"raw_merge={int(raw_merge)} source_tool={source_tool or '_'} "
-                    f"score={existing[0].get('score', 0):.3f}"
-                )
-                return bucket["id"], True, ""
-            except Exception as e:
-                rt.logger.warning(f"Merge failed, creating new / 合并失败，新建: {e}")
+        try:
+            merged_into = await _merge_into(
+                existing[0]["id"], content=content, tags=tags, importance=importance, domain=domain,
+                valence=valence, arousal=arousal, raw_merge=raw_merge, why_remembered=why_remembered,
+                source_tool=source_tool, meaning=meaning, media=media,
+            )
+        except Exception as e:
+            merged_into = False
+            rt.logger.warning(f"Merge failed, creating new / 合并失败，新建: {e}")
+        if merged_into:
+            rt.logger.info(
+                f"op=merge_or_create phase=branch branch=merge bucket_id={existing[0]['id']} "
+                f"source_tool={source_tool or '_'} score={existing[0].get('score', 0):.3f}"
+            )
+            return existing[0]["id"], True, ""
 
     # v3 Commit B：反向匹配。走到这里说明没有合并（分数不够 / 目标桶
     # pinned/protected / 合并本身失败）——如果 search() 确实找到过一个有
@@ -835,55 +852,6 @@ async def check_duplicate_for(new_bucket_id: str, new_text: str, threshold: floa
         rt.logger.warning(f"check_duplicate_for outer error: {e}")
 
 
-async def check_plan_resolution(new_event_text: str, source_bucket_id: str = "") -> None:
-    """fire-and-forget：扫描 active plan，向量相似 > 0.7 的让 LLM 保守判断是否完成。"""
-    try:
-        all_b = await rt.bucket_mgr.list_all(include_archive=False)
-        active_plans = [
-            b for b in all_b
-            if b["metadata"].get("type") == "plan"
-            and b["metadata"].get("status", "active") == "active"
-        ]
-        if not active_plans:
-            return
-        plan_candidates = []
-        if rt.embedding_engine and getattr(rt.embedding_engine, "enabled", False):
-            try:
-                sims = await rt.embedding_engine.search_similar(new_event_text, top_k=_PLAN_VECTOR_TOPK)
-                sim_map = {bid: sc for bid, sc in sims}
-                for p in active_plans:
-                    if sim_map.get(p["id"], 0.0) > _PLAN_VECTOR_THRESHOLD:
-                        plan_candidates.append(p)
-                # 向量预筛没命中任何 plan → fallback 到全量（上限保护）
-                if not plan_candidates:
-                    plan_candidates = active_plans[:_PLAN_FALLBACK_CAP]
-            except Exception as e:
-                rt.logger.warning(f"plan resolution: vector pre-filter failed, falling back: {e}")
-                plan_candidates = active_plans[:_PLAN_FALLBACK_CAP]
-        else:
-            # 无向量后端：直接把所有 active plan 送 LLM 判定（上限防止过多调用）
-            plan_candidates = active_plans[:_PLAN_FALLBACK_CAP]
-        for p in plan_candidates:
-            try:
-                judgement = await rt.dehydrator.judge_plan_resolution(
-                    p["content"], new_event_text
-                )
-                if judgement.get("resolved") and judgement.get("confidence", 0.0) >= _PLAN_LLM_CONFIDENCE_MIN:
-                    await rt.bucket_mgr.update(
-                        p["id"],
-                        status="resolved",
-                        resolution_reason=judgement.get("reason", "")[:_RESOLUTION_REASON_MAX],
-                        resolved_by=source_bucket_id or "",
-                    )
-                    rt.logger.info(
-                        f"plan auto-resolved: {p['id']} — {judgement.get('reason', '')[:_LOG_REASON_PREVIEW]}"
-                    )
-            except Exception as e:
-                rt.logger.warning(f"plan resolution judgement failed for {p['id']}: {e}")
-    except Exception as e:
-        rt.logger.warning(f"check_plan_resolution outer error: {e}")
-
-
 # ============================================================
 # plan 标完成时的回执提示（只提示，不动别的桶）
 # ------------------------------------------------------------
@@ -906,4 +874,3 @@ def plan_related_untouched_note(plan_meta: dict) -> str:
 
 # 向后兼容：保留下划线别名（部分历史调用点用 _ 前缀）
 _check_duplicate_for = check_duplicate_for
-_check_plan_resolution = check_plan_resolution

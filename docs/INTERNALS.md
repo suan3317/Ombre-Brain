@@ -115,7 +115,7 @@ Ombre-Brain/
 - **surface_pool.py** — 哪些桶能主动出现、属于核心准则还是偶遇池、抬头怎么写；breath / hook / pulse / 后台共用。
 - **surface_state.py** — 翻页的进度和"上次露面"，存在桶目录下的 `_surface_state.json`，不写进桶文件。
 - **visit_clock.py** — 来过的日子表 `_visit_days.json`；年龄按这张表数。
-- **dehydrator.py** — 通过 OpenAI 兼容 LLM API 做四件事：`analyze()` 自动打标、`merge()` 内容融合、`digest()` 日记拆分、`dehydrate()` 摘要压缩；外加 `judge_plan_resolution()` 给 plan 自动结案做 LLM 双判。带 SQLite 缓存避免重复 API 调用。
+- **dehydrator.py** — 通过 OpenAI 兼容 LLM API 做四件事：`analyze()` 自动打标、`merge()` 内容融合、`digest()` 日记拆分、`dehydrate()` 摘要压缩；外加 `judge_plan_resolution()` 给「这条 plan 看着完成了」的提示做判断。带 SQLite 缓存避免重复 API 调用。
 - **embedding_engine.py** — 「门面 + 后端」两层向量化：后端只有**一个 OpenAI 兼容 API 实现**（默认 Gemini 云端）；门面负责 SQLite 存取、余弦搜索、孤儿对账、模型/维度一致性校验（不一致记 OB-W005，不阻止启动）。**本地离线向量化**不是另一个后端，而是把 `base_url` 指向 OB 托管的 Ollama 边车（bge-m3，由 `web/ollama_local.py` 拉起子进程）。旧文档的「bge-small-zh / sentence-transformers 懒加载」已废弃。
 - **bm25_index.py** — BM25 稀疏检索（jieba 中文分词），给 `bucket_manager.search()` 提供 TF-IDF 加权的关键词召回（Dim 7）。`rank_bm25` / `jieba` 是软依赖，未装则静默 no-op，不影响其余维度；索引由 BucketManager 持有，写后脏标记、search 时懒重建。
 - **import_memory.py** — Claude JSON / ChatGPT / DeepSeek / Markdown / 纯文本五种格式的历史对话导入，分块处理 + 断点续传 + 词频规律检测。
@@ -142,7 +142,7 @@ src/tools/
 ├── _runtime.py    # 依赖注入容器：config / bucket_mgr / dehydrator / decay_engine /
 │                #   embedding_engine / import_engine / logger / fire_webhook / mark_op
 ├── _common.py     # 多个工具共享的 helper：内容限额/pinned 配额/check_duplicate_for/
-│                #   check_plan_resolution/merge_or_create
+│                #   merge_or_create
 ├── breath/        # feel/importance/surface/search 四分支，__init__.py 转发
 ├── hold/          # core/feel/pinned 三分支，__init__.py 统一入口与参数校验
 ├── grow/          # core/shortpath（短内容快路径在 shortpath，raw_merge=True）
@@ -153,7 +153,7 @@ src/tools/
 └── i/             # core：自我认知条目读写（dispatch=i_core），iter 2.x 新增
 ```
 
-路线：`server.X(...)` → `tools.X.dispatch(...)`（`__init__.py`）→ 分支函数。所有分支只通过 `from .. import _runtime as rt` 读依赖，不能 `import server`。`server.py` 保留了 `_check_content_size / _check_pinned_quota / _max_bucket_bytes / _max_pinned / _merge_or_create / _check_duplicate_for / _check_plan_resolution` 这几个别名，让仍引用它们的调用点不需要改。
+路线：`server.X(...)` → `tools.X.dispatch(...)`（`__init__.py`）→ 分支函数。所有分支只通过 `from .. import _runtime as rt` 读依赖，不能 `import server`。`server.py` 保留了 `_check_content_size / _check_pinned_quota / _max_bucket_bytes / _max_pinned / _merge_or_create / _check_duplicate_for` 这几个别名，让仍引用它们的调用点不需要改。
 
 ### 1.y web/ 包结构（HTTP 层从 server.py 拆出后）
 
@@ -210,7 +210,7 @@ hold / grow（Claude 决策）
        bucket_mgr.search(content, limit=1, domain_filter)
               │
        score > merge_threshold(75)?
-        ├─ 是 → dehydrator.merge() → bucket_mgr.update()
+        ├─ 是 → 新原文接在老原文后面 → bucket_mgr.update()
         └─ 否 → bucket_mgr.create()
               │
               ▼
@@ -299,7 +299,7 @@ feel 桶自身：
 两种路径：
 
 - **Feel 模式** (`feel=True`)：跳过 LLM 分析，自动注入 `__feel__` 标签，写入 `feel/沉淀物/`。`source_bucket` 提供时把源桶标记为 `digested=True` 并写 `model_valence`。返回 `🫧feel→{id}`。
-- **普通模式**：`analyze()` → 用户传入的 `valence`/`arousal` 优先于 LLM 结果（B-09 修复）→ `_merge_or_create(raw_merge=True)`（相似度 > `merge_threshold` 时以分隔线追加原文，否则新建）→ 原文落盘后投递 embedding outbox → 异步触发 `_check_plan_resolution()` 扫 active plans。返回 `合并→{name}` 或 `新建→{name}`。`analyze()` 或 embedding 不可用时只降级元数据/向量索引，正文仍原样落盘；**hold 永远不调 `dehydrate()`/`merge()` 压缩正文**。
+- **普通模式**：`analyze()` → 用户传入的 `valence`/`arousal` 优先于 LLM 结果（B-09 修复）→ `_merge_or_create(raw_merge=True)`（相似度 > `merge_threshold` 时以分隔线追加原文，否则新建）→ 原文落盘后投递 embedding outbox → 看一眼有没有 plan 像是完成了，有就在回执里提示。返回 `合并→{name}` 或 `新建→{name}`。`analyze()` 或 embedding 不可用时只降级元数据/向量索引，正文仍原样落盘；**hold 永远不调 `dehydrate()`/`merge()` 压缩正文**。
 
 (改动注意：`pinned=True` 走单独分支直接创建到 `permanent/`，importance 强制锁 10，不走合并；用户显式传 valence/arousal=0.0 也算「有效」，必须走 `0 <= v <= 1` 判定，不能用 `if valence` 否则 0.0 会被忽略——这就是 B-09。)
 
@@ -309,7 +309,7 @@ feel 桶自身：
 
 - 短内容（< 30 字符）走快速路径：`analyze()` + `_merge_or_create()`，跳过 `digest()` 节省一次 API。
 - 正常路径：`dehydrator.digest()` 拆为 2~6 条 → 每条独立走 `_merge_or_create()`，单条失败 try/except 隔离，标 `⚠️条目名`。
-- 末尾异步触发 `_check_plan_resolution()`。
+- 末尾看一眼有没有 plan 像是完成了，有就在回执里提示（见 3.7）。
 
 返回示例：`3条|新2合1\n📝体检结果\n📌朋友聚餐\n📎近期焦虑情绪`。
 
@@ -356,7 +356,7 @@ feel 桶自身：
 
 **严格字符串去重**：登记前扫描所有 `status="active"` 的 plan 桶，若存在 `content` 与新内容**完全字符串相等**的桶，直接返回原 ID 不重复创建（避免重复 `plan("还没回邮件")` 刷屏）。
 
-**自动结案机制**：每次 `hold()` 或 `grow()` 末尾 `asyncio.create_task(_check_plan_resolution())` —— 向量预筛（>0.7）→ LLM 双判 (`resolved && confidence >= 0.7`) → 写 `status="resolved"` + `resolution_reason` + `resolved_by`。任何异常都吞掉，不影响主流程。无 embedding 时整个机制跳过（保守，宁漏报不误报）。
+**完成提示（只提示，不代判）**：每次 `hold()` 或 `grow()` 写完后走 `tools/_plan_hints.py` —— 向量预筛（>0.7）→ LLM 判断 (`resolved && confidence >= 0.7`)，且依据那句能在新内容里逐字找到 → 回执末尾加一句。plan 的字段一个不动，由住户自己 `trace` 结。最多等 8 秒，没等到的挂到下一次回执；同一句依据对同一条 plan 只提示一次（记在 `_plan_hints.json`）。出错只记日志。无 embedding 时跳过。
 
 ### 3.8 `letter_write` / `letter_read` — 信件
 
@@ -1416,7 +1416,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `0.65` | `breath` 检索 | 纯语义候选进入结果池的余弦相似度下限 |
 | `0.2` | `breath` 检索 | 情感重构系数 `(q_v - 0.5) × 0.2`，最大 ±0.1 |
 | `30` 字符 | `grow` | 短内容快速路径阈值 |
-| `0.7` | `_check_plan_resolution` | plan 自动结案向量预筛 |
+| `0.7` | `_plan_hints` | plan 完成提示的向量预筛 |
 | `0.7` | dream | feel 结晶相似度阈值 |
 | `0.5` | dream | 连接提示相似度阈值 |
 | `10` | dream | 取最近 N 条 |
@@ -1458,7 +1458,7 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `trace` 无字段变更 | — | 返回「没有任何字段需要修改。」 |
 | `dehydrator.dehydrate` API 不可用 | `api_available=False` | 不影响 breath；正文返回阶段不再调用 dehydrator |
 | `embedding.search_similar` 未启用 | enabled=False | 返回 `[]`，调用方 fallback |
-| `_check_plan_resolution` 无 embedding | — | 整体跳过（保守，不误报） |
+| `plan_hints` 无 embedding | — | 整体跳过（保守，不误报） |
 | `decay_cycle` list_all 失败 | 异常 | 返回 `{checked:0, error:str}`，不终止后台循环 |
 | `decay_cycle` 单桶评分失败 | 异常 | WARNING 日志，跳过该桶 |
 

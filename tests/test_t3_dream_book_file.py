@@ -84,7 +84,8 @@ def test_append_failure_does_not_fail_keep(tmp_path, monkeypatch):
 
     monkeypatch.setattr(de, "append_kept_dream_to_file", boom)
     result = dream_book_keep(str(tmp_path), "2026-11-23")
-    assert result == {"ok": True, "date": "2026-11-23", "already_kept": False}
+    assert result == {"ok": True, "date": "2026-11-23", "already_kept": False,
+                      "file_error": "OSError: 文件区不可写"}
     assert fm.load(dream_book_path(str(tmp_path), "2026-11-23"))["keep_status"] == "kept"
     assert not os.path.exists(dream_book_file_path(str(tmp_path)))
 

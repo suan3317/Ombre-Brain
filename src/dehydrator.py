@@ -86,7 +86,7 @@ _DEHYDRATE_MIN_TOKENS = 100
 _DEHYDRATE_INPUT_LIMIT = 3000
 _MERGE_INPUT_LIMIT = 2000     # 新旧各一份
 _ANALYZE_INPUT_LIMIT = 2000
-_DIGEST_INPUT_LIMIT = 5000    # 一天的日记量较大
+DIGEST_INPUT_LIMIT = 5000     # 一天的日记量较大；超过的由 grow 入口整次报错
 _PLAN_JUDGE_INPUT_LIMIT = 1500  # plan 与 new event 各一份
 
 # --- 各专用调用的 max_tokens 覆盖 ---
@@ -1194,7 +1194,7 @@ class Dehydrator:
         prompt = DIGEST_PROMPT_EN if ombre_lang() == "en" else DIGEST_PROMPT
         raw = await self._chat(
             prompt,
-            content[:_DIGEST_INPUT_LIMIT],
+            content[:DIGEST_INPUT_LIMIT],
             max_tokens=_DIGEST_MAX_TOKENS,
             temperature=_DIGEST_TEMPERATURE,
         )
@@ -1277,7 +1277,7 @@ class Dehydrator:
         """
         Conservative judgement (鼓励漏报，避免误报).
         保守判断：仅在新事件明确表示 plan 已完成时返回 resolved=True。
-        Returns: {"resolved": bool, "confidence": float, "reason": str}
+        Returns: {"resolved": bool, "confidence": float, "quote": str, "reason": str}
         Returns {"resolved": False} silently when API unavailable.
         """
         if not self.api_available:
@@ -1285,12 +1285,16 @@ class Dehydrator:
         system = _t(
             "你是一个保守的计划完成判断器。给定一条 plan 和一条新事件，"
             "只在新事件明确表示该 plan 已被完成、放弃或不再相关时，输出 resolved=true；"
-            "其它情况一律 false。返回严格 JSON：{\"resolved\": true/false, \"confidence\": 0~1, \"reason\": \"...\"}。"
+            "其它情况一律 false。quote 填新事件里能证明这一点的那一句，逐字照抄，不改一个字、不加省略号；"
+            "resolved=false 时 quote 填空串。返回严格 JSON："
+            "{\"resolved\": true/false, \"confidence\": 0~1, \"quote\": \"...\", \"reason\": \"...\"}。"
             "不要解释、不要 markdown、不要多余文本。",
             "You are a conservative plan-completion judge. Given a plan and a new event, "
             "output resolved=true only when the new event clearly shows the plan has been "
             "completed, abandoned, or is no longer relevant; false in every other case. "
-            "Return strict JSON: {\"resolved\": true/false, \"confidence\": 0-1, \"reason\": \"...\"}. "
+            "quote is the one sentence in the new event that proves it, copied character for character with "
+            "no edits and no ellipsis; use an empty string when resolved is false. Return strict JSON: "
+            "{\"resolved\": true/false, \"confidence\": 0-1, \"quote\": \"...\", \"reason\": \"...\"}. "
             "No explanation, no markdown, no extra text.",
         )
         user = (
@@ -1311,6 +1315,7 @@ class Dehydrator:
             return {
                 "resolved": parse_bool(data.get("resolved", False), default=False),
                 "confidence": float(data.get("confidence", 0.0)),
+                "quote": str(data.get("quote") or ""),
                 "reason": str(data.get("reason", ""))[:_PLAN_REASON_MAX],
             }
         except Exception as e:

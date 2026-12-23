@@ -30,6 +30,10 @@ def _root() -> str:
     return root
 
 
+class PortraitUnreadable(RuntimeError):
+    """画像或事实文件在，但读不出来。"""
+
+
 def _load(name: str, default):
     path = os.path.join(_root(), name)
     if not os.path.isfile(path):
@@ -37,8 +41,9 @@ def _load(name: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
-        return default
+    except Exception as e:
+        # 不能当成空的：接着一保存就把整份盖掉了
+        raise PortraitUnreadable(f"画像文件 portrait/{name} 读不出来({type(e).__name__})，没有改动它") from e
 
 
 def _save(name: str, data) -> None:
@@ -78,6 +83,7 @@ async function load() {
   const r = await fetch('/api/portrait/state');
   if (r.status === 401) { location.href='/dashboard'; return; }
   const d = await r.json();
+  if (!r.ok) { document.getElementById('plist').textContent = d.error || '读取失败'; return; }
   // 画像
   const box = document.getElementById('portraits'); box.innerHTML='';
   for (const t of ['persona','user','relationship']) {
@@ -149,10 +155,13 @@ def register(mcp) -> None:
         err = sh._require_auth(request)
         if err:
             return err
-        return JSONResponse({
-            "portrait": _load("portrait.json", _default_portrait()),
-            "facts": _load("facts.json", []),
-        })
+        try:
+            return JSONResponse({
+                "portrait": _load("portrait.json", _default_portrait()),
+                "facts": _load("facts.json", []),
+            })
+        except PortraitUnreadable as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
 
     @mcp.custom_route("/api/portrait/update", methods=["POST"])
     async def portrait_update_web(request: Request) -> Response:
@@ -168,7 +177,10 @@ def register(mcp) -> None:
         content = (body.get("content") or "").strip()[:2000]
         if target not in _TARGETS or tier not in _TIERS:
             return JSONResponse({"error": "target/tier 非法"}, status_code=400)
-        p = _load("portrait.json", _default_portrait())
+        try:
+            p = _load("portrait.json", _default_portrait())
+        except PortraitUnreadable as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
         p.setdefault(target, {})[tier] = {"text": content, "updated": _now()}
         _save("portrait.json", p)
         return JSONResponse({"ok": True})
@@ -182,7 +194,10 @@ def register(mcp) -> None:
         action = request.query_params.get("action", "")
         if action not in ("approve", "reject", "deprecate"):
             return JSONResponse({"error": "action 非法"}, status_code=400)
-        facts = _load("facts.json", [])
+        try:
+            facts = _load("facts.json", [])
+        except PortraitUnreadable as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
         hit = next((x for x in facts if x.get("id") == fid), None)
         if hit is None:
             return JSONResponse({"error": "没有这条事实"}, status_code=404)

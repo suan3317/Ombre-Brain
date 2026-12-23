@@ -180,6 +180,14 @@ _MEDIA_TITLE_MAX = 200
 _MEDIA_TYPE_MAX = 32
 _MEDIA_NOTE_MAX = 500
 
+# create(lifecycle=...) 收哪几格
+_LIFECYCLE_FIELDS = {
+    "plan": ("status", "change_log", "related_bucket"),
+    "letter": ("author", "user_name", "title", "letter_date"),
+}
+# 强信号只有这三种（见 record_strong_signal）
+_STRONG_SIGNAL_KINDS = ("hold_append", "meaning_append", "citation_credit")
+
 _METADATA_TEXT_LIMITS = {
     "status": 32,
     "type": 32,
@@ -1029,6 +1037,7 @@ class BucketManager:
         unlock_date: Optional[str] = None,
         locked_by: str = "",
         writer_name: str = "",
+        lifecycle: Optional[dict] = None,
     ) -> str:
         """
         Create a new memory bucket, return bucket ID.
@@ -1046,6 +1055,8 @@ class BucketManager:
         - bucket_id_override: 调用方提供的可读 id（如 feel 的
           ``feel_202605011423_V085``）。如果与已有桶冲突，自动追加秒级后缀。
           为空 → 走默认 ``generate_bucket_id()``（12 位 hex）。
+        - lifecycle: plan / letter 自己的那几格（_LIFECYCLE_FIELDS），和正文同一次落盘。
+          从前是先建桶再补，补的那步失败了回执照样说写了。
         """
         # ``allow_embedding_fallback`` is retained for API compatibility.
         # All memory types now write first; embedding is a derived index.
@@ -1139,6 +1150,13 @@ class BucketManager:
             metadata["locked_by"] = str(locked_by)[:16]
             if writer_name:
                 metadata["writer_name"] = self._sanitize_text(str(writer_name)).strip()[:120]
+        for key, value in (lifecycle or {}).items():
+            if key not in _LIFECYCLE_FIELDS.get(bucket_type, ()):
+                raise ValueError(f"{bucket_type} 桶没有 {key} 这一格")
+            metadata[key] = (
+                self._sanitize_text(str(value)).strip()[:_METADATA_TEXT_LIMITS[key]]
+                if key in _METADATA_TEXT_LIMITS else value
+            )
         if bucket_type == "permanent" or pinned:
             metadata["type"] = "permanent"
 
@@ -1363,6 +1381,10 @@ class BucketManager:
         lock so two concurrent update() calls on the same bucket_id can't
         interleave their read-modify-write and silently drop one side's
         field changes; it does not change what a single call does."""
+        if "last_meaningful_at" in kwargs:
+            # 只有 record_strong_signal() 能推进它；谁都能写，老化的钟就不准了。
+            logger.warning(f"update() ignored last_meaningful_at for {bucket_id}: only strong signals may set it")
+            del kwargs["last_meaningful_at"]
         lock = self._update_locks.setdefault(bucket_id, asyncio.Lock())
         async with lock:
             return await self._update_locked(
@@ -1541,8 +1563,8 @@ class BucketManager:
                   "semantic_unused_streak",
                   # v3 Commit C 新增两个时间语义字段：
                   # last_meaningful_at——只有 record_strong_signal() 一处
-                  # 写它（这里的透传只服务批量迁移脚本，日常路径不该走这里
-                  # 直接改）。event_at——事情发生的时刻，跟 created(记录进入
+                  # 写它：它直接调本方法；公开的 update() 会先把这一格摘掉。
+                  # event_at——事情发生的时刻，跟 created(记录进入
                   # 系统的时刻)是两回事；仅三用途(supersede 时序判断、
                   # "当时/后来"语义、未来事件新鲜度独立因子)，不进通用
                   # age_decay，_encoded_age_days()/retention() 不读这个字段。
@@ -2417,16 +2439,20 @@ class BucketManager:
         payload = {"source": source, "target": target_bucket_id, "location": location or ""}
         self._record_citation_ledger_event("CitationEvent", target_bucket_id, payload, now)
 
-        credited = not self._citation_credited_within_window(target_bucket_id, now)
+        # 账没落下来就不算：窗口靠这本账认，没记上还加分，下一次引用又会再加一次。
+        credited = (
+            not self._citation_credited_within_window(target_bucket_id, now)
+            and self._record_citation_ledger_event("CitationCredit", target_bucket_id, payload, now)
+        )
         if credited:
-            self._record_citation_ledger_event("CitationCredit", target_bucket_id, payload, now)
             await self.record_strong_signal(target_bucket_id, kind="citation_credit")
 
         return {"ok": True, "target": target_bucket_id, "credited": credited}
 
     def _record_citation_ledger_event(
         self, event_type: str, bucket_id: str, payload: dict, at: datetime
-    ) -> None:
+    ) -> bool:
+        """记上了返回 True。"""
         try:
             self.citation_ledger.append_event(
                 event_type=event_type,
@@ -2434,8 +2460,10 @@ class BucketManager:
                 trace_kind="citation",
                 payload={**payload, "at": at.isoformat()},
             )
+            return True
         except Exception as exc:
             logger.warning(f"citation ledger record failed for {event_type}:{bucket_id}: {exc}")
+            return False
 
     def _citation_credited_within_window(
         self, bucket_id: str, now: datetime, hours: float = _CITATION_CREDIT_WINDOW_HOURS
@@ -2475,6 +2503,8 @@ class BucketManager:
         bump_active、不直接加权，只把"这条记忆刚刚真的被用上了"这件事记下来，
         供 activity_bonus() 读取。
         """
+        if kind not in _STRONG_SIGNAL_KINDS:
+            raise ValueError(f"强信号没有 {kind!r} 这一种，只有 {' / '.join(_STRONG_SIGNAL_KINDS)}")
         if not await self._clear_streak(bucket_id, last_meaningful_at=now_iso()):
             return
         try:

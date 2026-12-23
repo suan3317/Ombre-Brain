@@ -99,6 +99,9 @@ async def test_grow_shortpath_explains_hold_style_single_memory(monkeypatch):
     async def fake_merge_or_create(**_kwargs):
         return "bucket-1", False, ""
 
+    async def no_hints(_text):
+        return ""
+
     async def fake_background(*_args, **_kwargs):
         return None
 
@@ -109,7 +112,7 @@ async def test_grow_shortpath_explains_hold_style_single_memory(monkeypatch):
     monkeypatch.setattr(shortpath.rt, "logger", FakeLogger(), raising=False)
     monkeypatch.setattr(shortpath.rt, "dehydrator", FakeDehydrator(), raising=False)
     monkeypatch.setattr(shortpath, "merge_or_create", fake_merge_or_create)
-    monkeypatch.setattr(shortpath, "check_plan_resolution", fake_background)
+    monkeypatch.setattr(shortpath, "plan_hints", no_hints)
     monkeypatch.setattr(shortpath, "check_duplicate_for", fake_background)
     monkeypatch.setattr(shortpath.asyncio, "create_task", fake_create_task)
 

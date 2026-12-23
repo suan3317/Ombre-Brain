@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover - py<3.9 not supported by this repo
 
 import frontmatter as fm
 
-from utils import config_file_path, ombre_lang as _ombre_lang, t as _t
+from utils import atomic_write_text, config_file_path, ombre_lang as _ombre_lang, t as _t
 
 try:  # jieba 软依赖，用法同 bm25_index.py：未装时静默降级，不炸管线
     import jieba.posseg as _jieba_posseg
@@ -982,18 +982,19 @@ def dream_book_keep(buckets_dir: str, date_str: str, now: datetime | None = None
     post["keep_status"] = "kept"
     post["kept_at"] = now.isoformat(timespec="seconds")
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(fm.dumps(post))
+        atomic_write_text(path, fm.dumps(post))
     except Exception as e:
         return {"ok": False, "error": _t(f"写入失败: {e}", f"Write failed: {e}")}
-    # T-3 修订 1:第一次变成 kept 时追加进文件区 梦境书.md;失败不影响 keep。
+    result = {"ok": True, "date": date_str, "already_kept": False}
+    # T-3 修订 1:第一次变成 kept 时追加进文件区 梦境书.md;失败不影响 keep,但要照实报给调用方。
     try:
         append_kept_dream_to_file(
             buckets_dir, date_str, post.get("tone", ""), post.get("level", ""), str(post.content or ""),
         )
     except Exception as e:
         logger.warning(f"dream_book: 追加文件区 {DREAM_BOOK_FILE_NAME} 失败(keep 已成功) {date_str}: {e}")
-    return {"ok": True, "date": date_str, "already_kept": False}
+        result["file_error"] = f"{type(e).__name__}: {e}"
+    return result
 
 
 def dream_book_delete(buckets_dir: str, date_str: str) -> dict:

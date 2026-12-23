@@ -44,6 +44,9 @@ async def test_hold_analysis_failure_preserves_exact_content(monkeypatch):
         captured.update(kwargs)
         return "bucket-1", False, ""
 
+    async def no_hints(_text):
+        return ""
+
     async def background(*_args, **_kwargs):
         return None
 
@@ -54,7 +57,7 @@ async def test_hold_analysis_failure_preserves_exact_content(monkeypatch):
     monkeypatch.setattr(hold_core.rt, "dehydrator", FailingDehydrator(), raising=False)
     monkeypatch.setattr(hold_core.rt, "logger", _Logger(), raising=False)
     monkeypatch.setattr(hold_core, "merge_or_create", fake_merge_or_create)
-    monkeypatch.setattr(hold_core, "check_plan_resolution", background)
+    monkeypatch.setattr(hold_core, "plan_hints", no_hints)
     monkeypatch.setattr(hold_core, "check_duplicate_for", background)
     monkeypatch.setattr(hold_core.asyncio, "create_task", close_task)
 

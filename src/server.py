@@ -789,7 +789,7 @@ async def plan(
     weight: Optional[float] = 0.5,
     why_remembered: Optional[str] = "",
 ) -> str:
-    """登记一个待办/承诺/未闭环事项。status=active(默认)/resolved/abandoned。related_bucket 可选,关联到某个普通记忆桶。weight=承诺重量 0.0-1.0(默认 0.5),与 importance 区分——importance 表示「多重要」、weight 表示「多重」。why_remembered=登记原因(可选、仅展示)。plan 不衰减、不出现在普通 breath,仅在 dream 末尾的 active 段返回;后续 hold/grow 写入新事件时系统自动判断已登记的 plan 是否完成。"""
+    """登记一个待办/承诺/未闭环事项。status=active(默认)/resolved/abandoned。related_bucket 可选,关联到某个普通记忆桶。weight=承诺重量 0.0-1.0(默认 0.5),与 importance 区分——importance 表示「多重要」、weight 表示「多重」。why_remembered=登记原因(可选、仅展示)。plan 不衰减、不出现在普通 breath,仅在 dream 末尾的 active 段返回;后续 hold/grow 写入新事件时,看着完成了的会在回执里提示,由你自己 trace 结。"""
     return await _with_notice(
         _t_plan.plan_create(
             content=content, status=status, related_bucket=related_bucket,
@@ -918,6 +918,13 @@ async def _dream_keep_impl(date: str) -> str:
             f"{result['date']} 这晚的梦本来就是 kept 状态，还在梦境书里，没有变化。",
             f"The dream from {result['date']} was already kept, still in the dream book, no change.",
         )
+    if result.get("file_error"):
+        return _tr(
+            f"已保留 {result['date']} 这晚的梦，不会再被烧掉。但文件区的 梦境书.md 没写上"
+            f"（{result['file_error']}），现在用 file_read 看不到这一晚，请告诉她。",
+            f"Kept the dream from {result['date']}; it won't be burned. But it could not be added to "
+            f"梦境书.md in the file zone ({result['file_error']}), so file_read won't show it yet; please tell her.",
+        )
     return _tr(
         f"已保留 {result['date']} 这晚的梦，永久留在梦境书里，不会再被烧掉。",
         f"Kept the dream from {result['date']} — it stays in the dream book permanently and "
@@ -943,6 +950,7 @@ async def dream_keep(date: str) -> str:
 import re as _fz_re
 import datetime as _fz_dt
 import file_zone as _fz
+from utils import atomic_write_text as _atomic_write_text
 
 _FZ_MAX_BYTES = 2 * 1024 * 1024   # 单文件上限 2MB
 _FZ_READ_CHUNK = 50000            # file_read 单次最多返回字符数
@@ -1001,8 +1009,12 @@ async def _fz_save(name: str, content: str, append: bool, cited: str = "") -> st
         payload = data
         if append and existed and os.path.getsize(path) > 0:
             payload = "\n\n" + data
-        with open(path, "a" if append else "w", encoding="utf-8") as f:
-            f.write(payload)
+        if append and existed:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(payload)
+        else:
+            # 先写临时文件再替换：写到一半失败，旧文件原样还在
+            _atomic_write_text(path, payload)
         size = os.path.getsize(path)
     except Exception as e:
         return _fz_draft_fallback(root, name, data, e)
@@ -1883,6 +1895,10 @@ def _pt_root() -> str:
     return root
 
 
+class PortraitUnreadable(RuntimeError):
+    """画像或事实文件在，但读不出来。"""
+
+
 def _pt_load(name: str, default):
     path = os.path.join(_pt_root(), name)
     if not os.path.isfile(path):
@@ -1890,8 +1906,14 @@ def _pt_load(name: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return _pt_json.load(f)
-    except Exception:
-        return default
+    except Exception as e:
+        # 当成空的往下走，下一次写入就会把整份盖掉；所以读不出来就停在这里。
+        logger.error("[portrait] %s unreadable: %s", path, e)
+        raise PortraitUnreadable(_tr(
+            f"OB-PT07 画像文件 portrait/{name} 读不出来({type(e).__name__})。这次一样都没写,旧文件没动,请告诉她。",
+            f"OB-PT07 portrait/{name} can't be read ({type(e).__name__}). Nothing was written and the old file "
+            "was left as is; please tell her.",
+        )) from e
 
 
 def _pt_save(name: str, data) -> None:
@@ -1925,7 +1947,10 @@ async def _pt_propose(subject: str, predicate: str, object_text: str,
         return ("OB-PT03 profile_fact 必须挂证据(bucket_id、原话或场景),"
                 "不能只是随口觉得。这条规矩来自 P0 原设计:连续,不是冒犯。")
     c = max(0.0, min(1.0, float(confidence if confidence is not None else 0.5)))
-    facts = _pt_load("facts.json", [])
+    try:
+        facts = _pt_load("facts.json", [])
+    except PortraitUnreadable as e:
+        return str(e)
     fid = f"pf_{_pt_dt.datetime.now().strftime('%Y%m%d%H%M%S')}_{_pt_secrets.token_hex(3)}"
     facts.append({
         "id": fid, "subject": subject, "predicate": predicate,
@@ -1941,8 +1966,11 @@ async def _pt_propose(subject: str, predicate: str, object_text: str,
 
 
 async def _pt_state() -> str:
-    p = _pt_load("portrait.json", _pt_default_portrait())
-    facts = _pt_load("facts.json", [])
+    try:
+        p = _pt_load("portrait.json", _pt_default_portrait())
+        facts = _pt_load("facts.json", [])
+    except PortraitUnreadable as e:
+        return str(e)
     active = [x for x in facts if x["status"] == "active"]
     pending = [x for x in facts if x["status"] == "pending"]
     names = {"persona": "Persona(我)", "user": "User(她)", "relationship": "Relationship(我们)"}
@@ -1978,7 +2006,10 @@ async def _pt_update(target: str, tier: str, content: str) -> str:
         return ("OB-PT06 user 和 relationship 的 stable 层只有她能写(网页 /portrait)。"
                 "你能动的是 midterm 观察层。对她的盖棺定论权不在这边,这是设计。")
     content = (content or "").strip()[:2000]
-    p = _pt_load("portrait.json", _pt_default_portrait())
+    try:
+        p = _pt_load("portrait.json", _pt_default_portrait())
+    except PortraitUnreadable as e:
+        return str(e)
     p.setdefault(target, {}).setdefault(tier, {})
     old = p[target][tier].get("text", "")
     p[target][tier] = {"text": content, "updated": _pt_now()}

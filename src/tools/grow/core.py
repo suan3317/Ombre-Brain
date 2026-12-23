@@ -8,12 +8,13 @@ tools/grow/core.py — grow 长内容主路径（digest + merge）
 
 关键行为：
 - digest 失败（API key 不可用）时直接 RuntimeError，不创建任何桶
-- 逐条调 merge_or_create（grow 路径用 LLM merge，会压缩老+新）
+- 逐条调 merge_or_create；并进老桶时原文接在后面，不压缩
+- 拆分只看得到前 DIGEST_INPUT_LIMIT 字，超过就整次报错，不悄悄丢后半截
 - iter 2.0：每次 grow 调用生成一个 ``grow_batch_id``，同批次新建桶共享，
   source_tool 一律为 ``grow``；合并到的老桶不改 source_tool
 - 单条失败不影响其他；按字节上限校验单条尺寸
 - embedding 失败时桶正常创建，返回追加向量化降级警告
-- 末尾 fire-and-forget 触发 plan 自动闭环（用整段原文做匹配）
+- 像是完成了的 plan 只在回执末尾提示，不动它
 
 不做什么（边界）：
 - 不写 feel：grow 是事件归档，不是反思
@@ -33,9 +34,10 @@ from .._common import (
     check_content_size,
     check_grow_items_payload,
     check_duplicate_for,
-    check_plan_resolution,
     resolve_citations,
 )
+from .._plan_hints import plan_hints
+from dehydrator import DIGEST_INPUT_LIMIT
 from utils import t as _t
 
 
@@ -46,6 +48,14 @@ def _default_domain() -> list[str]:
 
 
 async def grow_core(content: str, cited: str = "") -> str:
+    if len(content) > DIGEST_INPUT_LIMIT:
+        return _t(
+            f"这段有 {len(content)} 字，一次最多拆 {DIGEST_INPUT_LIMIT} 字，超了 {len(content) - DIGEST_INPUT_LIMIT} 字。"
+            "这次一样都没写。分几次传，或者自己拆好用 items 传（一条一件事，原文照存）。",
+            f"This is {len(content)} characters; one call splits at most {DIGEST_INPUT_LIMIT}, "
+            f"{len(content) - DIGEST_INPUT_LIMIT} over. Nothing was written. Send it in parts, or split it "
+            "yourself and pass items (one event each, stored verbatim).",
+        )
     try:
         items = await rt.dehydrator.digest(content)
     except Exception as e:
@@ -109,7 +119,6 @@ async def grow_core(content: str, cited: str = "") -> str:
             )
             results.append(f"⚠️{item.get('name', '?')}")
 
-    asyncio.create_task(check_plan_resolution(content))
     if cited:
         # v3 Commit B：一次 grow() 调用可能拆成多条桶，cited 是"这整次输出
         # 用到了哪些既有记忆"，不属于批次里某一条具体的桶——用 batch_id
@@ -121,7 +130,7 @@ async def grow_core(content: str, cited: str = "") -> str:
     ) + "\n".join(results)
     if embed_warnings:
         summary += f"\n⚠️ {embed_warnings[0]}"
-    return summary
+    return summary + await plan_hints(content)
 
 
 async def grow_items(items: list, cited: str = "") -> str:
@@ -130,7 +139,7 @@ async def grow_items(items: list, cited: str = "") -> str:
     与 grow_core 的关键差别（issue 的诉求）：
     - **不调 digest**：跳过廉价 LLM 的二次拆分+改写，正文一字不动（消除第二次失真）；
     - 每条只调 analyze() 打元数据（domain/valence/arousal/tags/name），不碰正文；
-    - 合并走 raw_merge=True（原文追加，不 LLM 压缩老+新），消除第三次失真。
+    - 合并走 raw_merge=True（原文追加）。
     存储沿用 grow 风格：共享 grow_batch_id，source_tool=grow，dashboard 仍可按批展示。
     """
     payload_err = check_grow_items_payload(items)
@@ -188,7 +197,7 @@ async def grow_items(items: list, cited: str = "") -> str:
                 name=meta.get("suggested_name", ""),
                 source_tool="grow",
                 grow_batch_id=batch_id,
-                raw_merge=True,  # 逐字追加，合并不压缩
+                raw_merge=True,
             )
             if embed_warn and embed_warn not in embed_warnings:
                 embed_warnings.append(embed_warn)
@@ -203,7 +212,6 @@ async def grow_items(items: list, cited: str = "") -> str:
             rt.logger.warning(f"grow items 条目处理失败 / verbatim item failed: {e}")
             results.append("⚠️")
 
-    asyncio.create_task(check_plan_resolution("\n".join(clean)))
     if cited:
         asyncio.create_task(resolve_citations(cited, source=f"grow_batch:{batch_id}", location="grow"))
     summary = _t(
@@ -218,4 +226,4 @@ async def grow_items(items: list, cited: str = "") -> str:
             "Tagging API temporarily unavailable: content saved verbatim, no compression "
             "applied; metadata falls back to local neutral defaults.",
         )
-    return summary
+    return summary + await plan_hints("\n".join(clean))

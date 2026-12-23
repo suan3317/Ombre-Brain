@@ -128,7 +128,7 @@
 - `plan("帮她查一下医保政策", weight=0.9, why_remembered="她明天就要交材料了")` — 重承诺，带原因。
 - `plan("尝试每天写一段日记", weight=0.2)` — 轻承诺。
 
-**plan 不衰减、不出现在普通 breath**，只在 dream 末尾给你看。后续每次 `hold/grow` 写新事件时，我会用向量+LLM 双判自动判断「这条事件是不是把某个 plan 闭环了」，如果是就自动把这条 plan 标 resolved。不管是自动判的还是我自己标的，plan 完成都只改 plan 自己，`related_bucket` 不会跟着沉底；要一起放下，单独 `trace(那个桶, resolved=1)`。
+**plan 不衰减、不出现在普通 breath**，只在 dream 末尾给你看。后续每次 `hold/grow` 写新事件时，系统会看「这条事件是不是把某个 plan 闭环了」，看着像就在回执末尾提示一句，附上依据的原话；它不动 plan，真完成了我自己 `trace` 结。plan 完成只改 plan 自己，`related_bucket` 不会跟着沉底；要一起放下，单独 `trace(那个桶, resolved=1)`。
 
 **严格字符串去重**：完全一样的 plan 不会重复创建，会返回原 ID。
 

@@ -10,7 +10,7 @@ merge_or_create，省一次 LLM 拆分调用。
 - 调 analyze 拿 domain/valence/arousal/tags/suggested_name
 - 用 raw_merge=True 与 hold 对齐：保留原文不压缩（修了 2.0 之前
   短日记被 LLM 偷偷压缩的 bug）
-- 写完 fire-and-forget：plan 自动闭环 + 新桶疑似重复扫描
+- 写完 fire-and-forget：新桶疑似重复扫描；像是完成了的 plan 只在回执里提示
 
 不做什么（边界）：
 - 不拆分：短到这种程度本就该是单条
@@ -24,7 +24,8 @@ import asyncio
 import uuid
 
 from .. import _runtime as rt
-from .._common import merge_or_create, check_duplicate_for, check_plan_resolution, resolve_citations
+from .._common import merge_or_create, check_duplicate_for, resolve_citations
+from .._plan_hints import plan_hints
 from utils import t as _t
 
 
@@ -61,7 +62,6 @@ async def grow_shortpath(content: str, cited: str = "") -> str:
         grow_batch_id=batch_id,
     )
     action = _t("合并", "merged") if is_merged else _t("新建", "created")
-    asyncio.create_task(check_plan_resolution(content, source_bucket_id=result_name))
     if not is_merged:
         asyncio.create_task(check_duplicate_for(result_name, content.strip()))
     if cited:
@@ -74,4 +74,4 @@ async def grow_shortpath(content: str, cited: str = "") -> str:
     )
     if embed_warn:
         result += f"\n⚠️ {embed_warn}"
-    return result
+    return result + await plan_hints(content)

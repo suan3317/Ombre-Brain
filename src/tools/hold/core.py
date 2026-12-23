@@ -14,7 +14,8 @@ tools/hold/core.py — hold 普通存入分支（含自动合并）
 - 调 _common.merge_or_create 走合并/新建
 - iter 2.0：source_tool 写 ``hold``；合并到老桶时只更新 ``last_merged_by``
 - embedding 失败时桶正常创建，返回追加向量化降级警告
-- 写完 fire-and-forget：plan 自动闭环判断 + 新桶疑似重复扫描
+- 写完 fire-and-forget：新桶疑似重复扫描
+- 新内容像是说明某条 plan 完成了，就在回执末尾提示一句（最多等 8 秒），不动那条 plan
 
 不做什么（边界）：
 - 不做 pinned 配额检查（那是 pinned 分支的事）
@@ -29,7 +30,8 @@ import asyncio
 
 from .. import _runtime as rt
 from utils import t as _t
-from .._common import merge_or_create, check_duplicate_for, check_plan_resolution, resolve_citations
+from .._common import merge_or_create, check_duplicate_for, resolve_citations
+from .._plan_hints import plan_hints
 
 
 def _default_domain() -> list[str]:
@@ -96,7 +98,6 @@ async def store_core(
     )
 
     action = _t("合并", "merged") + "→" if is_merged else _t("新建", "created") + "→"
-    asyncio.create_task(check_plan_resolution(content, source_bucket_id=result_name))
     if not is_merged:
         asyncio.create_task(check_duplicate_for(result_name, content))
     else:
@@ -117,4 +118,4 @@ async def store_core(
             "Tagging API temporarily unavailable: content saved verbatim, no compression applied; "
             "metadata falls back to local neutral defaults.",
         )
-    return result
+    return result + await plan_hints(content)

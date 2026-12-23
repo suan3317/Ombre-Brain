@@ -78,7 +78,7 @@ _MAX_INPUT_CHARS = 2000
 
 # 同一段文本短时间内被多条链路重复请求向量（同一个 breath(query=...) 里
 # bucket_mgr.search() 和 surface_search() 各查一次；同一个 hold() 里
-# merge_or_create/check_duplicate_for/check_plan_resolution 各嵌入一次同样的
+# merge_or_create/check_duplicate_for/plan_hints 各嵌入一次同样的
 # content）。同一 (text, model) 恒定映射到同一向量，缓存最近 N 条查询结果即可
 # 把这些重复请求拦在进程内，不用每次都打真实向量 API。
 _QUERY_CACHE_MAXSIZE = 32
