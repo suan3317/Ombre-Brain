@@ -167,22 +167,17 @@ def register(mcp) -> None:
             ok = await sh.bucket_mgr.update(bucket_id, **updates)
             if not ok:
                 return JSONResponse({"error": "update failed"}, status_code=500)
-            # --- plan 看板把 plan 显式标 resolved → 联动 related_bucket / resolved_by ---
-            # rule.md §1：与 trace_core 同一逻辑（人工/AI 显式路径）。
-            cascaded: list[str] = []
+            # plan 标完成只改 plan 自己；有 related_bucket 时在返回里说一声它没动。
+            notice = ""
             if updates.get("status") == "resolved":
-                from tools._common import cascade_plan_resolved_to_buckets
-                merged_meta = {**old_meta, **{k: v for k, v in updates.items() if k != "change_log"}}
-                try:
-                    cascaded = await cascade_plan_resolved_to_buckets(merged_meta, bucket_id)
-                except Exception as e:
-                    logger.warning(f"plans/action cascade outer error: {e}")
+                from tools._common import plan_related_untouched_note
+                notice = plan_related_untouched_note(old_meta)
             # 返回体不包含 change_log（它很长，前端会重拉 /api/plans 刷新）
             return JSONResponse({
                 "ok": True,
                 "id": bucket_id,
                 "updates": {k: v for k, v in updates.items() if k != "change_log"},
-                "cascaded_resolved": cascaded,
+                "notice": notice,
             })
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)

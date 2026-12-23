@@ -386,21 +386,14 @@ async def trace_core(
     # update(content=...) 会投递 embedding outbox（见 bucket_manager.py），这里不需要
     # 也不应该重复调用 generate_and_store，否则同一条内容会多打一次向量 API。
 
-    # --- plan 桶人工/AI 显式 resolve → 联动 related_bucket / resolved_by ---
-    # rule.md §1：plan 是承诺，承诺被显式放下，承载它的事件桶也不该再浮上来。
-    # 仅在 trace 把 plan.status 改成 resolved 时触发；其他路径（自动二判）不联动。
-    cascaded: list[str] = []
+    # plan 标完成只改 plan 自己；有 related_bucket 时在回执里说一声它没动。
+    related_note = ""
     if (
         bucket.get("metadata", {}).get("type") == "plan"
         and updates.get("status") == "resolved"
     ):
-        from .._common import cascade_plan_resolved_to_buckets
-        # 用更新后的 metadata 视图，确保 related_bucket / resolved_by 是最新值
-        merged_meta = {**bucket.get("metadata", {}), **{k: v for k, v in updates.items() if k != "change_log"}}
-        try:
-            cascaded = await cascade_plan_resolved_to_buckets(merged_meta, bucket_id)
-        except Exception as e:
-            rt.logger.warning(f"trace plan cascade outer error: {e}")
+        from .._common import plan_related_untouched_note
+        related_note = plan_related_untouched_note(bucket.get("metadata", {}))
 
     _display_updates = {
         k: v for k, v in updates.items()
@@ -437,12 +430,7 @@ async def trace_core(
         changed += f" → {resolved_hint(bool(updates['resolved']))}"
     if "digested" in updates:
         changed += digested_hidden if updates["digested"] else digested_unhidden
-    if cascaded:
-        changed += _t(
-            f" → 同步把 {len(cascaded)} 个关联事件桶也标为已放下（{', '.join(cascaded)}）",
-            f" → also marked {len(cascaded)} related event bucket(s) as let go "
-            f"({', '.join(cascaded)})",
-        )
     if cited_recorded:
         changed += (", " if changed else "") + f"cited={','.join(cited_recorded)}"
-    return _t(f"已修改记忆桶 {bucket_id}: {changed}", f"Updated bucket {bucket_id}: {changed}")
+    receipt = _t(f"已修改记忆桶 {bucket_id}: {changed}", f"Updated bucket {bucket_id}: {changed}")
+    return f"{receipt}\n{related_note}" if related_note else receipt

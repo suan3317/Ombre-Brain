@@ -865,60 +865,23 @@ async def check_plan_resolution(new_event_text: str, source_bucket_id: str = "")
 
 
 # ============================================================
-# 显式 plan→bucket 联动（人工/AI 路径）
+# plan 标完成时的回执提示（只提示，不动别的桶）
 # ------------------------------------------------------------
-# 当 plan 桶被「人工或 AI 显式」标为 resolved 时，把它指向的
-# related_bucket / resolved_by 两个普通桶也同步标 resolved=True。
-# 这是 rule.md §1 哲学落地：plan 是承诺，承诺被放下，承载这条承诺
-# 的事件桶也不该再浮上来。
-#
-# 不联动的路径：check_plan_resolution（LLM 自动二判）—— 自动判定
-# 的可信度低于人工/AI 显式动作，避免把活的事件桶意外打沉。
-#
-# 反向不做：bucket trace(resolved=1) 不联动 plan（plan 是独立承诺，
-# 单条事件结束不等于承诺达成）。
+# 这里过去有一段 plan→bucket 联动：plan 一标完成，就把 related_bucket /
+# resolved_by 指向的普通桶也标 resolved。2026-12-22 撤掉——related_bucket
+# 只是「关联到某个普通记忆桶」，挂的常是规矩桶、背景桶；resolved_by 更是
+# 证明 plan 完成的那条新记忆。放下是判断，不替住户连带着下。
 # ============================================================
-async def cascade_plan_resolved_to_buckets(plan_meta: dict, plan_id: str) -> list[str]:
-    """把 plan_meta 里 related_bucket / resolved_by 指向的普通桶标 resolved。
-
-    入参：plan 桶的 metadata + plan_id（仅用于日志）。
-    出参：实际被联动到的 bucket_id 列表（已存在、未删除、未本来就 resolved）。
-    异常：单个桶失败不影响其他；外层异常仅记日志、返回已联动列表。
-    """
-    linked: list[str] = []
-    if not isinstance(plan_meta, dict):
-        return linked
-    candidates: list[str] = []
-    for key in ("related_bucket", "resolved_by"):
-        val = (plan_meta.get(key) or "").strip() if isinstance(plan_meta.get(key), str) else ""
-        # resolved_by 可能是 "manual" / "llm_judge"，不是 bucket_id，跳过
-        if not val or val in ("manual", "llm_judge"):
-            continue
-        if val not in candidates:
-            candidates.append(val)
-    for bid in candidates:
-        try:
-            b = await rt.bucket_mgr.get(bid)
-            if not b:
-                continue
-            meta = b.get("metadata", {})
-            # 已经 resolved 就不重复操作（避免无意义 touch）
-            if meta.get("resolved"):
-                continue
-            # plan 不联动 plan；letter 也跳过（永久保留）
-            if meta.get("type") in ("plan", "letter"):
-                continue
-            ok = await rt.bucket_mgr.update(bid, resolved=True)
-            if ok:
-                linked.append(bid)
-                rt.logger.info(
-                    f"plan→bucket cascade: plan={plan_id} → bucket={bid} resolved=True"
-                )
-        except Exception as e:
-            rt.logger.warning(
-                f"plan→bucket cascade failed: plan={plan_id} bucket={bid} err={e}"
-            )
-    return linked
+def plan_related_untouched_note(plan_meta: dict) -> str:
+    """plan 有 related_bucket 时返回一句"关联桶没动"，没有就返回空串。"""
+    related = plan_meta.get("related_bucket") if isinstance(plan_meta, dict) else None
+    related = related.strip() if isinstance(related, str) else ""
+    if not related:
+        return ""
+    return _t(
+        f"关联桶 {related} 没动，要一起放下请单独 trace。",
+        f"Related bucket {related} was left untouched; trace it separately to let it go too.",
+    )
 
 
 # 向后兼容：保留下划线别名（部分历史调用点用 _ 前缀）
