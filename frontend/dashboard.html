@@ -7182,6 +7182,12 @@ async function saveEmbedKey() {
   await _saveEnvKeys(updates, 'emb-key-msg');
 }
 
+// 数字框取值：0 是合法值，只有空着 / 不是数字才用默认（`|| 默认` 会把 0 吃掉）。
+function numberOr(raw, fallback) {
+  var n = parseFloat(raw);
+  return isFinite(n) ? n : fallback;
+}
+
 async function saveConfig(persist) {
   var body = {
     dehydration: {
@@ -7202,7 +7208,7 @@ async function saveConfig(persist) {
       breath_max_results: parseInt(document.getElementById('cfg-sf-breath-results').value) || 20,
       breath_max_tokens: parseInt(document.getElementById('cfg-sf-breath-tokens').value) || 20000,
       feel_max_tokens: parseInt(document.getElementById('cfg-sf-feel-tokens').value) || 6000,
-      min_weight: parseFloat(document.getElementById('cfg-sf-min-weight').value) || 2.5,
+      min_weight: numberOr(document.getElementById('cfg-sf-min-weight').value, 2.5),
     },
     anchor: {
       max_count: parseInt(document.getElementById('cfg-anchor-max-count').value) || 24,

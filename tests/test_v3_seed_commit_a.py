@@ -160,6 +160,7 @@ class TestDecayEngineSeed:
     @pytest.mark.asyncio
     async def test_run_cycle_skips_seed_but_archives_equivalent_dynamic(self, decay_eng, bucket_mgr):
         decay_eng.threshold = 9999.0
+        decay_eng.auto_archive_enabled = True
         seed_id = await bucket_mgr.create(content="老种子", importance=5, domain=["测试"])
         plain_id = await bucket_mgr.create(content="老普通桶", importance=5, domain=["测试"])
         await bucket_mgr.set_seed(seed_id, True)
@@ -174,6 +175,7 @@ class TestDecayEngineSeed:
 
     @pytest.mark.asyncio
     async def test_run_cycle_skips_seed_from_auto_resolve(self, decay_eng, bucket_mgr):
+        decay_eng.auto_resolve_enabled = True
         seed_id = await bucket_mgr.create(content="低重要度老种子", importance=2, domain=["测试"])
         await bucket_mgr.set_seed(seed_id, True)
         _backdate(bucket_mgr, seed_id, 100)
@@ -247,6 +249,7 @@ class TestDecayEngineSeed:
     @pytest.mark.asyncio
     async def test_acceptance_4a_seed_survives_full_cycle_and_clamps_to_floor(self, decay_eng, bucket_mgr):
         decay_eng.threshold = 9999.0  # 逼迫一切非豁免桶归档，制造"迁移前已严重衰减"的对照场景
+        decay_eng.auto_archive_enabled = True
         seed_id = await bucket_mgr.create(
             content="从未检索、importance=10 的种子", importance=10, domain=["测试"],
         )

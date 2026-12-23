@@ -19,6 +19,7 @@ web/config_api.py — Dashboard 配置 / 环境变量 / API Key 测试 / 模型�
 ========================================
 """
 
+import math
 import os
 import sys
 import secrets
@@ -62,6 +63,23 @@ _USE_CURRENT_SENTINELS = {
     "__use_current__": "dehydration",
     "__use_current_embed__": "embedding",
 }
+
+
+_DEFAULT_MIN_WEIGHT = 2.5
+
+
+def _parse_min_weight(raw) -> float | None:
+    """surfacing.min_weight 的取值：0 就是 0；空着（null / 空串）用默认；
+    不是有限数字返回 None，调用方保持原值不动。范围 0-10。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return _DEFAULT_MIN_WEIGHT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return max(0.0, min(10.0, value))
 
 
 def _norm_provider_url(url: str) -> str:
@@ -221,7 +239,9 @@ def register(mcp) -> None:
                 "breath_max_results": int(sh.config.get("surfacing", {}).get("breath_max_results") or 20),
                 "breath_max_tokens": int(sh.config.get("surfacing", {}).get("breath_max_tokens") or 20000),
                 "feel_max_tokens": int(sh.config.get("surfacing", {}).get("feel_max_tokens") or 6000),
-                "min_weight": float(sh.config.get("surfacing", {}).get("min_weight", 2.5)),
+                "min_weight": _parse_min_weight(
+                    sh.config.get("surfacing", {}).get("min_weight")
+                ),
             },
             # 返修单一号改动五：anchor 上限从硬编码改为可配置。
             "anchor": {
@@ -469,12 +489,10 @@ def register(mcp) -> None:
                         pass
             # 返修单一号改动三:浮现权重下限,浮点数,0-10。
             if "min_weight" in body["surfacing"]:
-                try:
-                    val = float(body["surfacing"]["min_weight"])
-                    sf["min_weight"] = max(0.0, min(10.0, val))
+                val = _parse_min_weight(body["surfacing"]["min_weight"])
+                if val is not None:
+                    sf["min_weight"] = val
                     updated.append("surfacing.min_weight")
-                except (TypeError, ValueError):
-                    pass
 
         # --- Anchor cap (返修单一号改动五) ---
         if "anchor" in body and isinstance(body["anchor"], dict):
@@ -560,10 +578,9 @@ def register(mcp) -> None:
                             except (TypeError, ValueError):
                                 pass
                     if "min_weight" in body["surfacing"]:
-                        try:
-                            sc_sf["min_weight"] = float(body["surfacing"]["min_weight"])
-                        except (TypeError, ValueError):
-                            pass
+                        val = _parse_min_weight(body["surfacing"]["min_weight"])
+                        if val is not None:
+                            sc_sf["min_weight"] = val
                     if "sampling" in body["surfacing"] and isinstance(body["surfacing"]["sampling"], dict):
                         sc_samp = sc_sf.setdefault("sampling", {})
                         if not isinstance(sc_samp, dict):

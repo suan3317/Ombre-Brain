@@ -103,11 +103,13 @@ dehydration:
   timeout_seconds: 120             # LLM request timeout seconds / LLM 请求超时秒数
 
 # --- Decay parameters / 记忆衰减参数 ---
-# Simulates Ebbinghaus forgetting curve, auto-archives inactive memories
-# 模拟艾宾浩斯遗忘曲线，自动归档不活跃的记忆
+# Simulates the Ebbinghaus forgetting curve; auto-archive / auto-resolve are off by default
+# 模拟艾宾浩斯遗忘曲线；自动归档、自动结案默认都不做
 decay:
   lambda: 0.05                    # Decay rate / 衰减速率（越大遗忘越快）
-  threshold: 0.3                  # Archive threshold / 归档阈值
+  auto_archive_enabled: false     # Archive buckets scoring below threshold / 低于归档阈值的桶自动归档
+  auto_resolve_enabled: false     # Auto-resolve importance<=4 idle >30 days (never plan/letter) / 重要度≤4、30 天没动的自动标已放下（不碰 plan / letter）
+  threshold: 0.3                  # Archive threshold, only used when auto_archive_enabled / 归档阈值，自动归档打开时才用
   check_interval_hours: 24        # Check interval (hours) / 衰减检查间隔（小时）
   emotion_weights:
     base: 1.0                     # Base weight / 基础权重

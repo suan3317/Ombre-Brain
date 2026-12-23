@@ -220,6 +220,7 @@ async def test_decay_cycle_preserves_explicit_permanent_bucket_without_pinned_fl
         domain=["rules"],
     )
 
+    decay_eng.auto_archive_enabled = True
     stats = await decay_eng.run_decay_cycle()
     bucket = await bucket_mgr.get(permanent_id)
 

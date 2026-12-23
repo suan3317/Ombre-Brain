@@ -268,7 +268,6 @@ async def surface_default(max_results: int, max_tokens: int, tag_filter: list, f
         and int(b["metadata"].get("importance") or 0) >= 8
     ][:2]
     cold_start_ids = {b["id"] for b in cold_start}
-    _ = pinned_ids  # suppress unused-var warning; used implicitly for logging only
     scored_deduped = [b for b in scored if b["id"] not in cold_start_ids]
     scored_with_cold = cold_start + scored_deduped
 
@@ -430,7 +429,8 @@ async def surface_default(max_results: int, max_tokens: int, tag_filter: list, f
     dream_results: list[str] = []
     if not budget_blocked and random.random() < 0.03:
         try:
-            shown_ids = {b["id"] for b in candidates}
+            # 核心准则段给过的不再重复；seed 走 wake 的继承区，不从这里冒。
+            shown_ids = {b["id"] for b in candidates} | pinned_ids
             resolved_pool = [
                 b for b in all_buckets
                 if _can_surface(b)
@@ -438,6 +438,7 @@ async def surface_default(max_results: int, max_tokens: int, tag_filter: list, f
                 and b["id"] not in shown_ids
                 and b["metadata"].get("type") not in ("feel", "plan", "letter")
                 and not b["metadata"].get("pinned")
+                and not parse_bool(b["metadata"].get("seed"), default=False)
             ]
             if resolved_pool:
                 random.shuffle(resolved_pool)

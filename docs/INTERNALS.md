@@ -226,7 +226,7 @@ hold / grow（Claude 决策）
               ▼
        decay_engine 后台循环（每 24h）→ run_decay_cycle()
               │
-       score < threshold(0.3)？
+       auto_archive_enabled(默认 false) 且 score < threshold(0.3)？
         ├─ 是 → bucket_mgr.archive() → 移入 archive/{domain}/，type="archived"
         └─ 否 → 继续存活
 ```
@@ -1270,7 +1270,7 @@ final_score = importance × activation_count^0.3
 
 ### 5.2 自动结案（auto-resolve）
 
-每个 `run_decay_cycle()` 中：
+开关 `decay.auto_resolve_enabled`，**默认 false（不做）**。plan / letter 永远跳过。打开后每个 `run_decay_cycle()` 中：
 
 ```
 if not resolved && importance ≤ 4 && days_since > 30:
@@ -1282,7 +1282,7 @@ if not resolved && importance ≤ 4 && days_since > 30:
 
 ### 5.3 自动归档
 
-`score < threshold(0.3)` → `bucket_mgr.archive()`：读 frontmatter 改 `type="archived"` → 写回 → `shutil.move()` 到 `archive/{primary_domain}/`。
+开关 `decay.auto_archive_enabled`，**默认 false（不做，threshold 是多少都不归档）**；手动归档不受影响。打开后：`score < threshold(0.3)` → `bucket_mgr.archive()`：读 frontmatter 改 `type="archived"` → 写回 → `shutil.move()` 到 `archive/{primary_domain}/`。
 
 ### 5.4 搜索评分（bucket_manager.search）
 
@@ -1357,7 +1357,9 @@ normalized = total / w_sum × 100   # 归一化到 0~100
 | `embedding.base_url` | （继承 dehydration） | 可独立配置 |
 | `embedding.api_key` | （继承 dehydration） | 可独立配置 |
 | `decay.lambda` | `0.05` | 衰减速率 λ |
-| `decay.threshold` | `0.3` | 归档分阈值 |
+| `decay.auto_archive_enabled` | `false` | 低分桶自动归档，默认不做 |
+| `decay.auto_resolve_enabled` | `false` | 重要度 ≤4 且 30 天没激活的自动结案，默认不做；不碰 plan / letter |
+| `decay.threshold` | `0.3` | 归档分阈值，自动归档打开时才用 |
 | `decay.check_interval_hours` | `24` | 后台扫描间隔 |
 | `decay.emotion_weights.base` | `1.0` | 情感权重基值 |
 | `decay.emotion_weights.arousal_boost` | `0.8` | arousal 加成系数 |

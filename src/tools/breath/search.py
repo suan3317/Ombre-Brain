@@ -30,7 +30,7 @@ import random
 
 from ombrebrain.policy.surfacing import SurfacePolicyVM
 from .. import _runtime as rt
-from utils import t as _t
+from utils import parse_bool, t as _t
 from ._verbatim import render_stored_bucket, stored_data_notice
 from decay_engine import band_of
 
@@ -95,6 +95,23 @@ def _bucket_has_tags(meta: dict, tag_filter: list) -> bool:
 
 def _can_surface_search(bucket: dict) -> bool:
     return _SURFACE_POLICY.evaluate_bucket(bucket, mode="search").allowed
+
+
+def _can_drift(bucket: dict, domain_filter: list | None, tag_filter: list) -> bool:
+    """随机带出来的那几条够不够格：它们不是搜到的，是自己冒出来的，所以守
+    默认浮现的规则（dont_surface / anchor / 私有类型不冒），再排掉 seed；
+    本次检索带的 domain / tags 过滤同样要守。resolved 不挡——"忽然想起来"
+    本来就是给已放下的留的口子。"""
+    meta = bucket["metadata"]
+    if not _SURFACE_POLICY.evaluate_bucket(bucket, mode="spontaneous").allowed:
+        return False
+    if parse_bool(meta.get("seed"), default=False):
+        return False
+    if domain_filter:
+        wanted = {d.lower() for d in domain_filter}
+        if not wanted & {str(d).lower() for d in meta.get("domain") or []}:
+            return False
+    return _bucket_has_tags(meta, tag_filter)
 
 
 async def _record_semantic_recall_streaks(bucket_ids: list) -> None:
@@ -256,7 +273,7 @@ async def surface_search(
             low_weight = [
                 b for b in all_buckets
                 if b["id"] not in matched_ids
-                and b["metadata"].get("type") not in ("feel", "plan", "letter")
+                and _can_drift(b, domain_filter, tag_filter)
                 and rt.decay_engine.calculate_score(b["metadata"]) < 2.0
             ]
             if low_weight:

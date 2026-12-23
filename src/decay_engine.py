@@ -3,8 +3,9 @@
 decay_engine.py — 记忆衰减引擎，模拟人类遗忘曲线
 ========================================
 
-这个文件负责给每个桶算「现在还有多重」的权重分，然后把分数掉到阈值以下
-的桶搬到 archive。后台一个 asyncio 任务每隔 N 小时跑一次。
+这个文件负责给每个桶算「现在还有多重」的权重分。后台一个 asyncio 任务每隔
+N 小时跑一次；把低分桶搬到 archive、给旧的小事自动结案这两步各有开关
+（decay.auto_archive_enabled / decay.auto_resolve_enabled），默认都关。
 
 关键行为：
 - 打分公式（改进版艾宾浩斯 + 情感坐标）：
@@ -252,6 +253,14 @@ class DecayEngine:
         self.decay_lambda = decay_cfg.get("lambda", _DEFAULT_LAMBDA)
         self.threshold = decay_cfg.get("threshold", _DEFAULT_THRESHOLD)
         self.check_interval = decay_cfg.get("check_interval_hours", _DEFAULT_CHECK_INTERVAL_HRS)
+        # 两个会改动桶状态的自动动作都默认关（Silvia 2026-12-22 定不自动归档；
+        # 自动结案留不留在衰减议题里定）。关着时 threshold 是多少都不归档。
+        self.auto_archive_enabled = parse_bool(
+            decay_cfg.get("auto_archive_enabled"), default=False
+        )
+        self.auto_resolve_enabled = parse_bool(
+            decay_cfg.get("auto_resolve_enabled"), default=False
+        )
 
         # --- Emotion weight params (continuous arousal coordinate) ---
         # --- 情感权重参数（基于连续 arousal 坐标）---
@@ -621,9 +630,9 @@ class DecayEngine:
     # ---------------------------------------------------------
     async def run_decay_cycle(self) -> dict:
         """
-        Execute one decay cycle: iterate dynamic buckets, archive those
-        scoring below threshold.
-        执行一轮衰减：遍历动态桶，归档得分低于阈值的桶。
+        Execute one decay cycle: score active buckets and self-heal embeddings;
+        auto-resolve / auto-archive only run when their switches are on.
+        执行一轮衰减：算分、补向量；自动结案和自动归档各有开关，默认都不做。
 
         Returns stats: {"checked": N, "archived": N, "lowest_score": X}
         """
@@ -642,14 +651,15 @@ class DecayEngine:
         for bucket in buckets:
             meta = bucket.get("metadata", {})
 
-            # Skip anchor / seed / permanent / pinned / protected / feel / i buckets
+            # Skip anchor / seed / permanent / pinned / protected / feel / i / plan / letter
             # 跳过 anchor、seed、固化桶、钉选/保护桶、feel 桶和 i（自我认知）桶
+            # plan 由 status 管生命周期，letter 永久保存，都不许被自动结案
             # i 桶承诺永不衰减（tools/i/core.py 注释）——必须在此显式排除
             # anchor 是 dynamic 桶上的 bool 标记，不锁高 importance，必须显式排除
             # v3 Commit A：seed 同样是 dynamic 桶上的 bool 标记，不受一切负
             # 反馈（含这里的自动归档 *和* 下面的自动结案），必须显式排除。
             if (
-                meta.get("type") in ("permanent", "feel", "i")
+                meta.get("type") in ("permanent", "feel", "i", "plan", "letter")
                 or meta.get("pinned")
                 or meta.get("protected")
                 or parse_bool(meta.get("anchor"), default=False)
@@ -661,7 +671,8 @@ class DecayEngine:
 
             # --- Auto-resolve: imp≤4 + >30 days old + not resolved → auto resolve ---
             # --- 自动结案：重要度≤4 + 超过30天 + 未解决 → 自动 resolve ---
-            if not meta.get("resolved", False):
+            # 开关 decay.auto_resolve_enabled，默认关。
+            if self.auto_resolve_enabled and not meta.get("resolved", False):
                 imp = int(meta.get("importance") or _DEFAULT_IMPORTANCE)
                 # auto-resolve 路径上时间字段坏 → 按 999 天处理（加速会被结案）
                 days_since = _days_since_active(
@@ -699,8 +710,8 @@ class DecayEngine:
             lowest_score = min(lowest_score, score)
 
             # --- Below threshold → archive (simulate forgetting) ---
-            # --- 低于阈值 → 归档（模拟遗忘）---
-            if score < self.threshold:
+            # --- 低于阈值 → 归档（模拟遗忘）；开关 decay.auto_archive_enabled，默认关 ---
+            if self.auto_archive_enabled and score < self.threshold:
                 try:
                     success = await self.bucket_mgr.archive(bucket["id"])
                     if success:

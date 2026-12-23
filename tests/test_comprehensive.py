@@ -860,6 +860,7 @@ class TestDecayEngineRunCycle:
         import frontmatter as fm
         decay_engine.bucket_mgr = bucket_mgr
         decay_engine.threshold = 9999.0  # Set threshold very high to force archiving
+        decay_engine.auto_archive_enabled = True
 
         bid = await bucket_mgr.create(
             content="low score bucket", importance=1, domain=["测试"]
@@ -879,6 +880,7 @@ class TestDecayEngineRunCycle:
     async def test_run_cycle_skips_pinned(self, decay_engine, bucket_mgr):
         decay_engine.bucket_mgr = bucket_mgr
         decay_engine.threshold = 9999.0  # Force archive anything low
+        decay_engine.auto_archive_enabled = True
 
         bid = await bucket_mgr.create(content="pinned bucket", pinned=True)
         await decay_engine.run_decay_cycle()
@@ -894,6 +896,7 @@ class TestDecayEngineRunCycle:
 
         decay_engine.bucket_mgr = bucket_mgr
         decay_engine.threshold = 9999.0  # Force archive anything low
+        decay_engine.auto_archive_enabled = True
 
         anchor_id = await bucket_mgr.create(
             content="需要长期保留的关系坐标", importance=5, domain=["测试"]
@@ -926,6 +929,7 @@ class TestDecayEngineRunCycle:
     async def test_run_cycle_skips_feel_buckets(self, decay_engine, bucket_mgr):
         decay_engine.bucket_mgr = bucket_mgr
         decay_engine.threshold = 9999.0  # Force archive anything
+        decay_engine.auto_archive_enabled = True
 
         bid = await bucket_mgr.create(content="feel bucket", bucket_type="feel")
         await decay_engine.run_decay_cycle()
