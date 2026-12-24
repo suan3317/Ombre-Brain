@@ -18,6 +18,7 @@ def post(pid, text="正文", who="silvia", parent=None, **extra):
 @pytest.fixture
 def web(monkeypatch):
     """假的外网：pages 里没有的一律 404；asked 记下问过什么。"""
+    import server  # noqa: F401  先装好再换假外网:它的依赖装载时要用真的 httpx
     pages, asked = {}, []
 
     def answer(request):
@@ -144,19 +145,47 @@ async def test_unfinished_thread_never_passes_as_whole(web):
 
 
 @pytest.mark.asyncio
-async def test_comments_first_twenty_without_the_thread_itself(web):
+async def test_comments_without_the_thread_itself(web):
     head, more = post(1, "第1句", replies=2850), post(2, "第2句", parent=1)
     replies = [more] + [post(100 + i, f"评论{i}\n换行", "fan", parent=1) for i in range(25)]
     replies.insert(2, post(300, "楼中楼", parent=100))
     web.put(head, [head, more], replies)
-    out = await x.x_read("https://x.com/a/status/1")
-    assert "显示 2850 条" in out and "给 20 条" in out and out.count("第2句") == 1
-    assert "• Fan (@fan): 评论0 换行" in out and "  ↳ Silvia (@silvia): 楼中楼" in out and "评论19" not in out
+    out = await x.x_read("https://x.com/a/status/1", comments=20)
+    assert "显示 2850 条" in out and "挑了 20 条" in out and out.count("第2句") == 1
+    assert "• Fan (@fan): 评论0 换行" in out and "  ↳ Silvia (@silvia): 楼中楼" in out
+    assert "评论19" in out and "评论20" not in out
     web.pages["conversation/1"] = httpx.TimeoutException("慢")
     out = await x.x_read("https://x.com/a/status/1")
     assert "第1句" in out and "评论这次没取到" in out
     web.put(post(3, replies=8))
     assert "接口没给出来" in await x.x_read("https://x.com/a/status/3")
+
+
+def fan(pid, text, likes, parent=1):
+    return post(pid, text, "fan", parent=parent, likes=likes)
+
+
+@pytest.mark.asyncio
+async def test_five_most_liked_comments_with_their_replies(web):
+    replies = [fan(10, "甲", 1), fan(11, "乙", 9), fan(12, "乙的回复一", 500, 11), fan(13, "回复的回复", 0, 12),
+               fan(14, "乙的回复三", 0, 11), fan(15, "丙", 1), fan(16, "丁", None), fan(17, "戊", 3), fan(18, "己", 1)]
+    web.put(post(1, replies=22), replies=replies)
+    out = await x.x_read("https://x.com/a/status/1")
+    said = out.split("---\n")[1].split("\n")
+    assert "显示 22 条" in said[0] and "挑了 5 条" in said[0]
+    assert [line.split(": ")[1].split("（")[0] for line in said[1:]] == ["乙", "乙的回复一", "回复的回复", "戊", "甲", "丙", "己"]
+    assert [line[:3] == "  ↳" for line in said[1:]] == [False, True, True, False, False, False, False]
+    assert (await x.x_read("https://x.com/a/status/1", comments=1)).count("Fan") == 3
+    assert (await x.x_read("https://x.com/a/status/1", comments=99)) == (await x.x_read("https://x.com/a/status/1", comments=20))
+
+
+@pytest.mark.asyncio
+async def test_zero_comments_asks_for_none(web):
+    web.put(post(1, replies=22), replies=[fan(10, "甲", 1)])
+    for none in (0, -3):
+        web.asked.clear()
+        out = await x.x_read("https://x.com/a/status/1", comments=none)
+        assert "正文" in out and "评论" not in out and web.asked == [x._API + "thread/1"]
 
 
 @pytest.mark.asyncio
@@ -189,4 +218,12 @@ def test_registered_next_to_xhs_read():
     import inspect
     import server
     assert "\n" not in inspect.getdoc(server.x_read)
-    assert "拿不到" in inspect.getdoc(server.x_read) and "读不到" in inspect.getdoc(server.x_read)
+    assert "comments=0~20" in inspect.getdoc(server.x_read) and "读不到" in inspect.getdoc(server.x_read)
+
+
+@pytest.mark.asyncio
+async def test_the_tool_passes_comments_on(web):
+    import server
+    web.put(post(1, replies=22), replies=[fan(10 + i, f"评论{i}", 1) for i in range(9)])
+    for kw, n in (({}, 5), ({"comments": None}, 5), ({"comments": 0}, 0), ({"comments": 7}, 7)):
+        assert (await server.x_read("https://x.com/a/status/1", **kw)).count("@fan") == n

@@ -1458,12 +1458,13 @@ async def xhs_read(
 async def x_read(
     url: str,
     include_images: Optional[bool] = True,
+    comments: Optional[int] = 5,
 ) -> str:
-    """x_read:读取 X(推特)帖子(read X/Twitter post)。输入帖子链接(x.com、twitter.com、t.co 等),返回作者、时间、正文全文(一串连发给整串)、被引用的帖子、互动数据、评论(至多20条,更多的拿不到)与图片直链(至多9张)。视频只有封面;私密或已删的读不到。include_images=false 只返回文字省 token。免登录。"""
+    """x_read:读取 X(推特)帖子(read X/Twitter post)。输入帖子链接(x.com、twitter.com、t.co 等),返回作者、时间、正文全文(一串连发给整串)、被引用的帖子、互动数据、评论(默认 5 条,comments=0~20 可调)与图片直链(至多9张)。视频只有封面;私密或已删的读不到。include_images=false 不带图。"""
     return await _with_notice(
-        _t_x.x_read(url, bool(include_images)),
+        _t_x.x_read(url, bool(include_images), 5 if comments is None else comments),
         op="x_read",
-        args={"url": url, "include_images": include_images},
+        args={"url": url, "include_images": include_images, "comments": comments},
     )
 
 # =============================================================

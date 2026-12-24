@@ -10,13 +10,14 @@ tools/x_read.py — 读一条 X（推特）帖子（E-22）
 - t.co 短链只看它指向哪，不去访问目标
 - 一串连发整串给。接口往后最多给 30 段就停、也不说没给全，所以从头尾接着取；
   接到上限还没完就写明，不拿半截当全文
-- 评论只有接口给的第一页，至多列 20 条
+- 评论只有接口给的第一页，从里面按点赞挑：默认 5 条，comments 可调（0~20，0 = 不带）；
+  楼中楼跟着主评论走，不单独算条数，每条至多带 2 条
 - 取不到就说取不到和原因
 
 不做什么（边界）：
 - 不登录任何 X 账号，不存凭证；不下载图片视频，只给直链
 
-对外暴露：x_read(url, include_images)
+对外暴露：x_read(url, include_images, comments)
 ========================================
 """
 
@@ -36,7 +37,9 @@ _HOSTS = {
     "x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com",
     "twittpr.com", "xcancel.com", "nitter.net",
 }
+_COMMENTS = 5
 _MAX_COMMENTS = 20
+_MAX_NESTED = 2      # 一条主评论底下至多带几条楼中楼
 _MAX_IMAGES = 9
 _MAX_MORE = 5        # 头尾各最多再接几次
 _FULL_PAGE = 10      # 末尾往后还有这么多段，就再问一次后面还有没有
@@ -208,7 +211,9 @@ def _media_count(post: dict) -> str:
     return f"［{'，'.join(said)}］" if said else ""
 
 
-def _comments(conversation, posts: list[dict]) -> str:
+def _comments(conversation, posts: list[dict], want: int) -> str:
+    if not want:
+        return ""
     if isinstance(conversation, Exception):
         return "评论这次没取到。"
     chain = {p["id"] for p in posts}
@@ -219,11 +224,23 @@ def _comments(conversation, posts: list[dict]) -> str:
     total = conversation["status"].get("replies") or 0
     if not rows:
         return f"评论：X 上显示 {total} 条，接口没给出来。" if total and len(posts) == 1 else ""
-    lines = [f"评论（X 上显示 {total} 条，不算楼中楼；这里连楼中楼给 {min(len(rows), _MAX_COMMENTS)} 条）："]
-    for r in rows[:_MAX_COMMENTS]:
-        nested = _parent(r) and _parent(r) not in chain
-        text = " ".join(_body(r).split())
-        lines.append(f"{'  ↳' if nested else '•'} {_who(r)}: {text}" + (f"（{r['likes']}赞）" if r.get("likes") else ""))
+    groups: list[list[dict]] = []      # 每组：主评论 + 它的楼中楼
+    home = {}                          # 评论编号 → 它在哪组；楼中楼的楼中楼也归主评论
+    for r in rows:
+        group = home.get(_parent(r))
+        if group is None:
+            group = []
+            groups.append(group)
+        group.append(r)
+        home[str(r.get("id"))] = group
+    picked = sorted(groups, key=lambda g: -(g[0].get("likes") or 0))[:want]
+    nested = f"，每条至多带 {_MAX_NESTED} 条楼中楼" if any(len(g) > 1 for g in picked) else ""
+    lines = [f"评论（X 上显示 {total} 条；这里按点赞挑了 {len(picked)} 条{nested}）："]
+    for group in picked:
+        for n, r in enumerate(group[:1 + _MAX_NESTED]):
+            text = " ".join(_body(r).split())
+            likes = f"（{r['likes']}赞）" if r.get("likes") else ""
+            lines.append(f"{'  ↳' if n else '•'} {_who(r)}: {text}{likes}")
     return "\n".join(lines)
 
 
@@ -240,7 +257,7 @@ def _pictures(posts: list[dict]) -> str:
         f"  [{i}] {kind}{link}" for i, (kind, link) in enumerate(found[:_MAX_IMAGES], 1))
 
 
-def _render(focal: dict, posts: list[dict], notes: list[str], conversation, include_images: bool) -> str:
+def _render(focal: dict, posts: list[dict], notes: list[str], conversation, include_images: bool, want: int) -> str:
     out = [_NOTICE, f"𝕏 {_who(focal)} · {_when(focal)}"]
     counts = (("💬", "replies"), ("🔁", "reposts"), ("❤️", "likes"), ("🔖", "bookmarks"), ("👁", "views"))
     out.append("  ".join(f"{icon} {focal[key]}" for icon, key in counts if focal.get(key) is not None))
@@ -262,7 +279,7 @@ def _render(focal: dict, posts: list[dict], notes: list[str], conversation, incl
             else:
                 out.append("［引用的那条取不到］")
     out += notes
-    comments = _comments(conversation, posts)
+    comments = _comments(conversation, posts, want)
     if comments:
         out.append("\n---\n" + comments)
     if include_images:
@@ -272,7 +289,8 @@ def _render(focal: dict, posts: list[dict], notes: list[str], conversation, incl
     return "\n".join(out)
 
 
-async def x_read(url: str, include_images: bool = True) -> str:
+async def x_read(url: str, include_images: bool = True, comments: int = _COMMENTS) -> str:
+    want = max(0, min(comments, _MAX_COMMENTS))
     link = str(url or "").strip().strip("\"'<>")
     async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, headers=_HEADERS) as client:
         try:
@@ -280,12 +298,11 @@ async def x_read(url: str, include_images: bool = True) -> str:
             post_id = _post_id(link)
             if not post_id:
                 return "OB-X01 这不是 X 帖子的链接。要 x.com/某人/status/数字 这样的，或指向它的 t.co 短链。"
-            first, conversation = await asyncio.gather(
-                _get(client, "thread/" + post_id), _get(client, "conversation/" + post_id), return_exceptions=True,
-            )
+            asks = [_get(client, "thread/" + post_id)] + ([_get(client, "conversation/" + post_id)] if want else [])
+            first, *rest = await asyncio.gather(*asks, return_exceptions=True)
             if isinstance(first, BaseException):
                 raise first
             posts, notes = await _whole_thread(client, first)
         except _Unavailable as e:
             return str(e)
-    return _render(first["status"], posts, notes, conversation, include_images)
+    return _render(first["status"], posts, notes, rest[0] if rest else None, include_images, want)
